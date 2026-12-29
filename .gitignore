@@ -1,0 +1,20 @@
+# Configuration privée et identifiants
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+private/
+
+# Données et artefacts locaux
+data/
+runtime/
+backups/
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

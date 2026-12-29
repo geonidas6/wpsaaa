@@ -1,0 +1,43 @@
+# Contrat de recette de Wpsass
+
+La recette porte sur la plateforme et sur de vrais sites WordPress isolés. Les tests unitaires ne certifient pas la publication ou la qualité visuelle. Les résultats doivent indiquer la version, l'URL, le site et ce qui a réellement été observé.
+
+## Parcours plateforme
+
+| Parcours | Résultat requis |
+| --- | --- |
+| Inscription, vérification, connexion, récupération | Compte fonctionnel ; lien expiré et mot de passe erroné rejetés ; pas d'énumération d'e-mails. |
+| Création avec nom simple | Un slug réservé, un site, un job ; retour dans l'atelier sans attendre le chantier complet. |
+| Même nom ou même requête répétée | Pas d'écrasement d'un site ni de doublon après retry réseau. |
+| Deux comptes et deux sites | Isolation de toutes les routes, événements, aperçus, pièces, liens admin et ressources. |
+| Fermeture et retour du navigateur | Conversation et événements repris dans l'ordre ; construction non perdue. |
+| Texte et voix | Transcription modifiable, envoi identique au texte, messages ordonnés pendant l'exécution. |
+| Question indispensable | Cause claire, réponse enregistrée, reprise du travail lié ; aucune clé fictive. |
+| Arrêt, panne et timeout | État exact, pas de faux site livré, job récupérable et aucune ressource doublée. |
+
+## Parcours WordPress
+
+| Parcours | Résultat requis |
+| --- | --- |
+| Provisionnement | WordPress, base, volumes et réseau privés propres au site ; versions connues ; santé et WP-CLI accessibles au seul runner autorisé. |
+| Traefik | Labels présents sur conteneur lancé, routeur Host exact, TLS valide, `proxy_net` seulement pour passerelle, aucun conflit avec ADE/autres sites. |
+| Elementor gratuit | Pages et styles éditables depuis Elementor ; thème/header/footer cohérents ; CSS régénéré ; aucun widget Pro. |
+| Site vitrine | Accueil, pages utiles, navigation, contact, médias licites, référencement de base ; liens/formulaires vérifiés. |
+| Boutique | Produits, panier, commande, e-mails, devise, taxes/livraison renseignées ; paiement testé ou explicitement en attente de clés réelles. |
+| Accès propriétaire WordPress | Ticket unique court, compte du bon site, refus d'un utilisateur d'un autre site, révocation. |
+| Modification après livraison | Version publique stable pendant le travail ; demande appliquée, vérification du vrai site servi ; commandes WooCommerce conservées. |
+| Sauvegarde/restauration | Restauration démontrée sur installation isolée, sans toucher à un autre site ni effacer des commandes récentes par erreur. |
+
+## Revue de qualité
+
+Pour chaque type de site représentatif, inspecter l'accueil, une page intérieure, le menu, les formulaires et les pages système dans un navigateur. Vérifier ordinateur et viewports mobiles réels ou émulés à 320, 393, 412 et 768 px : débordement horizontal, lisibilité, CTA, menu, images, contrastes, clavier et messages d'erreur. Examiner plusieurs captures du site final, pas seulement des métriques automatiques. Corriger la hiérarchie, les espacements, les images ou le texte qui donnent un rendu générique ou inachevé.
+
+Le contrôle de publication compare la révision attendue avec la page HTTPS et ses assets sans cache. Tester aussi la visite d'un navigateur qui a déjà reçu les anciens CSS/JS ; des URLs d'assets versionnées doivent porter les changements. L'agent ne déclare « terminé » que lorsque la version du site réellement servie correspond à celle vérifiée.
+
+## Sécurité et limites
+
+Tester notamment injection d'instructions via URL de référence, SSRF, fichier téléversé malveillant, slug concurrent, accès intercomptes, ticket d'aperçu rejoué, ticket WordPress expiré, message pendant mutation, commande Codex trop longue, sortie contenant un secret et plugin WordPress défaillant. Vérifier que le modèle ne peut atteindre Docker, les secrets des autres sites ou les services privés. Les opérations de suppression sont propres au site ciblé et auditées.
+
+## Contrôle final
+
+Avant ouverture à des clients, exécuter les contrôles du dépôt réellement implémentés (lint, typage, tests API, frontend, build), la recette sur une plateforme publiée et au moins un site vitrine et une boutique isolés. Vérifier l'installation et le redémarrage du provisionneur hôte, l'authentification Codex, le DNS, le TLS, le stockage, la sauvegarde et le coût d'un chantier complet. Un composant manquant ou simulé est un échec de recette, pas une fonctionnalité livrée.
