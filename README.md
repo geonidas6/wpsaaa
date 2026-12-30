@@ -26,6 +26,8 @@ Dans l'aperçu du studio, « Sélectionner » permet de désigner jusqu'à cinq 
 
 Le sélecteur vise aussi les éléments HTML à l'intérieur d'un widget Elementor : un titre, un paragraphe ou un lien est encadré individuellement, tandis que l'identifiant du widget reste disponible pour que Codex retrouve sa source. Un test sur le site éditorial de recette vérifie que le contour et le sélecteur correspondent exactement au `h1` et au paragraphe choisis.
 
+Les demandes faites dans le chat ou à partir d'une sélection sont liées à une tâche Codex par leur identifiant de message. Le studio signale une tâche en attente ou en cours dans le tiroir et sur l'aperçu ; les changements WordPress déclenchent un rafraîchissement de l'iframe. Une demande réelle sur le site éditorial a été reprise et vérifiée : le titre « Autres escapades » est rendu en rouge dans l'aperçu sur ordinateur et mobile.
+
 Clients et admins disposent de « Mon profil » pour modifier leur nom, e-mail, téléphone et mot de passe. L'admin voit également les fenêtres de quota du compte Codex utilisé par le serveur, avec le pourcentage restant et la réinitialisation. Ces limites concernent le compte serveur partagé, pas un quota individuel par client.
 
 La vérification des adresses et la récupération de compte sont implémentées avec un SMTP optionnel configurable dans l'administration ; aucun serveur SMTP réel n'a encore été fourni ni testé. Les sauvegardes ne sont pas encore copiées hors de l'hôte. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.

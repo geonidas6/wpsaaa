@@ -1043,7 +1043,11 @@ async def create_site(data: SiteIn, request: Request, user: Annotated[User, Depe
 
 @app.get("/api/sites/{site_id}")
 async def get_site(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
-    return site_json(await owned_site(site_id, user, session))
+    site = await owned_site(site_id, user, session)
+    result = site_json(site)
+    active = await session.scalar(select(Job).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])).order_by(Job.created_at).limit(1))
+    result["active_job"] = {"kind": active.kind, "status": active.status} if active else None
+    return result
 
 
 @app.post("/api/sites/{site_id}/retry")
@@ -1124,7 +1128,7 @@ async def add_message(site_id: str, data: MessageIn, request: Request, user: Ann
     queued = await session.scalar(select(func.count(Job.id)).where(Job.site_id == site.id, Job.kind == "build", Job.status == "pending"))
     if queued >= 10:
         raise HTTPException(429, "Trop de demandes en attente pour ce site")
-    msg = Message(site_id=site.id, role="user", content=data.content.strip(),
+    msg = Message(id=uid(), site_id=site.id, role="user", content=data.content.strip(),
                   context=json.dumps([target.model_dump() for target in data.targets], ensure_ascii=False))
     session.add(msg)
     session.add(Job(site_id=site.id, kind="build", payload=json.dumps({"message_id": msg.id})))

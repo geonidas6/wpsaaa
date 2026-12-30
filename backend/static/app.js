@@ -280,7 +280,7 @@ async function refreshSite() {
   if (!selectedSite) return;
   try {
     const site = await api(`/api/sites/${selectedSite.id}`);
-    if (site.revision !== selectedSite.revision || site.status !== selectedSite.status || site.stage !== selectedSite.stage) { selectedSite = site; updateStudio(); }
+    if (site.revision !== selectedSite.revision || site.status !== selectedSite.status || site.stage !== selectedSite.stage || JSON.stringify(site.active_job) !== JSON.stringify(selectedSite.active_job)) { selectedSite = site; updateStudio(); }
     renderMessages(await api(`/api/sites/${site.id}/messages`));
   } catch {}
 }
@@ -288,6 +288,13 @@ async function refreshSite() {
 function updateStudio() {
   const site = selectedSite;
   $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
+  const building = site.active_job?.kind === "build" || ["building", "updating"].includes(site.status);
+  const checking = site.active_job?.kind === "verify" || site.status === "reviewing";
+  const working = building || checking;
+  const progress = building ? site.active_job?.status === "pending" ? "Demande reçue · l’IA va commencer…" : "L’IA modifie votre site…" : "L’IA vérifie le site modifié…";
+  $("assistantProgress").hidden = !working; $("previewWorking").hidden = !working;
+  $("assistantProgressText").textContent = progress; $("previewWorkingText").textContent = progress;
+  $("assistantToggle").classList.toggle("assistant-working", working);
   $("retrySite").hidden = !["failed", "stopped"].includes(site.status);
   const saving = site.status === "backing_up";
   $("studioBackup").disabled = !["published", "waiting_for_input", "failed"].includes(site.status);
