@@ -223,7 +223,7 @@ async function refreshManage() {
       info.append(title, detail);
       const actions = document.createElement("div"); actions.className = "backup-row-actions";
       const restore = document.createElement("button"); restore.type = "button"; restore.textContent = "Restaurer"; restore.disabled = busy || !backupReady(site); restore.onclick = () => openBackupAction("restore", backup);
-      const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Supprimer"; remove.disabled = busy || !backupReady(site); remove.onclick = () => openBackupAction("delete", backup);
+      const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Supprimer"; remove.disabled = busy || !["published", "waiting_for_input", "failed", "stopped"].includes(site.status); remove.onclick = () => openBackupAction("delete", backup);
       actions.append(restore, remove); row.append(info, actions); list.append(row);
     }
     const log = $("historyList"); log.replaceChildren();

@@ -1237,7 +1237,11 @@ async def delete_site_backup(site_id: str, backup_id: str, request: Request, use
     site = await owned_site(site_id, user, session)
     await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
     await session.refresh(site)
-    await require_idle_site(site, session)
+    if site.status not in {"published", "waiting_for_input", "failed", "stopped"}:
+        raise HTTPException(409, "Attendez la fin du travail en cours sur ce site")
+    active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
+    if active:
+        raise HTTPException(409, "Une opération est déjà en cours sur ce site")
     backup = await session.scalar(select(BackupRecord).where(BackupRecord.id == backup_id, BackupRecord.site_id == site.id, BackupRecord.status == "available"))
     if not backup:
         raise HTTPException(404, "Sauvegarde introuvable")
@@ -1506,9 +1510,7 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
     if data.reply and row.kind != "delete_site":
         session.add(Message(site_id=site.id, role="assistant", content=data.reply[:12000]))
     if row.kind == "delete_backup" and data.status == "done":
-        item = await session.get(BackupRecord, json.loads(row.payload)["backup_id"])
-        if item:
-            item.status = "deleted"
+        await session.execute(delete(BackupRecord).where(BackupRecord.id == json.loads(row.payload)["backup_id"], BackupRecord.site_id == site.id))
     if row.kind == "delete_backup" and data.status == "failed":
         item = await session.get(BackupRecord, json.loads(row.payload)["backup_id"])
         if item:

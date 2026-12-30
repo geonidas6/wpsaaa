@@ -2,6 +2,7 @@
 import asyncio
 import secrets
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 from sqlalchemy import delete, select
@@ -45,6 +46,8 @@ async def run():
             limit = (await client.post("/internal/backups/policy", headers=machine)).json()["max_backups_per_site"]
             for index in range(limit + 1):
                 stamp = (platform.now() - timedelta(days=index)).strftime("%Y%m%dT%H%M%SZ")
+                if index == 0:
+                    actual_filename = f"{site_id}-{stamp}.wps1"
                 response = await client.post("/internal/backups/register", headers=machine, json={
                     "site_id": site_id, "filename": f"{site_id}-{stamp}.wps1", "source": "imported", "size_bytes": 100})
                 assert response.status_code == 200, response.text
@@ -52,6 +55,25 @@ async def run():
                 count = await session.scalar(select(platform.func.count(platform.BackupRecord.id)).where(
                     platform.BackupRecord.site_id == site_id, platform.BackupRecord.status == "available"))
                 assert count == limit
+                backup = await session.scalar(select(platform.BackupRecord).where(platform.BackupRecord.filename == actual_filename))
+                backup_id = backup.id
+                site = await session.get(platform.Site, site_id)
+                site.status = "stopped"
+                await session.commit()
+            archive = Path("/host-backups") / actual_filename
+            assert archive.parent.is_dir(), "Mount /var/lib/wpsass/backups at /host-backups"
+            archive.write_bytes(b"disposable backup deletion probe")
+            assert (await client.request("DELETE", f"/api/sites/{site_id}/backups/{backup_id}", headers=headers(stranger_token))).status_code == 404
+            response = await client.request("DELETE", f"/api/sites/{site_id}/backups/{backup_id}", headers=headers(owner_token))
+            assert response.status_code == 202, response.text
+            for _ in range(25):
+                await asyncio.sleep(1)
+                async with platform.Session() as session:
+                    record = await session.get(platform.BackupRecord, backup_id)
+                    site = await session.get(platform.Site, site_id)
+                if record is None and not archive.exists() and site.status == "stopped":
+                    break
+            assert record is None and not archive.exists() and site.status == "stopped"
             async with platform.Session() as session:
                 row = await session.get(platform.Site, site_id)
                 row.status = "published"
@@ -70,7 +92,7 @@ async def run():
             assert (await client.get(f"/api/sites/{site_id}", headers=headers(owner_token))).status_code == 404
             assert all(row["id"] != site_id for row in (await client.get("/api/sites", headers=headers(owner_token))).json())
             completed = True
-        print("backup_blocked_during_ai", True, "cross_account_isolation", True, "retention_limit", True, "site_deletion", True)
+        print("backup_blocked_during_ai", True, "cross_account_isolation", True, "retention_limit", True, "backup_file_and_record_deleted_while_stopped", True, "site_deletion", True)
     finally:
         if not completed:
             print("Disposable site retained for incident inspection")
