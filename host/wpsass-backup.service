@@ -1,0 +1,14 @@
+[Unit]
+Description=Encrypted Wpsass tenant backups
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/wpsass
+ExecStart=/usr/bin/python3 /opt/wpsass/host/backup.py backup-all
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wpsass /etc/wpsass

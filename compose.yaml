@@ -1,0 +1,56 @@
+services:
+  web:
+    build: ./backend
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      DATABASE_URL: postgresql+asyncpg://wpsass:${WPSASS_DB_PASSWORD:?required}@db:5432/wpsass
+      PROVISIONER_TOKEN: ${WPSASS_PROVISIONER_TOKEN:?required}
+      PUBLIC_URL: https://wpsass.it-sefako.com
+      MAX_TOTAL_SITES: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - default
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy_net
+      - traefik.http.routers.wpsass.rule=Host(`wpsass.it-sefako.com`)
+      - traefik.http.routers.wpsass.entrypoints=websecure
+      - traefik.http.routers.wpsass.tls=true
+      - traefik.http.routers.wpsass.tls.certresolver=myresolver
+      - traefik.http.routers.wpsass.service=wpsass
+      - traefik.http.services.wpsass.loadbalancer.server.port=8000
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: wpsass
+      POSTGRES_USER: wpsass
+      POSTGRES_PASSWORD: ${WPSASS_DB_PASSWORD:?required}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wpsass -d wpsass"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - default
+volumes:
+  database: {}
+networks:
+  default: {}
+  proxy:
+    external: true
+    name: proxy_net

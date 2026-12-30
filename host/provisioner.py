@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Host-side provisioner. It never gives the web container a Docker socket."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import socketserver
+import ssl
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+ROOT = Path("/var/lib/wpsass")
+SOCKET = Path("/run/wpsass/tools.sock")
+API = "https://wpsass.it-sefako.com"
+TOKEN_FILE = Path("/etc/wpsass/platform.env")
+CODEX_AUTH = Path("/root/.codex/auth.json")
+CODEX_BIN = Path("/root/.codex/packages/standalone/current/bin/codex")
+SITE_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f-]{27,36}$")
+
+
+def env_values() -> dict[str, str]:
+    return dict(line.split("=", 1) for line in TOKEN_FILE.read_text().splitlines() if "=" in line)
+
+
+def api(path: str, data: dict | None = None):
+    body = json.dumps(data).encode() if data is not None else b"{}"
+    request = urllib.request.Request(API + path, data=body, headers={
+        "Content-Type": "application/json", "X-Provisioner-Token": env_values()["WPSASS_PROVISIONER_TOKEN"]
+    }, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return None if response.status == 204 else json.load(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Wpsass API {path} failed: HTTP {error.code}") from error
+
+
+def tenant_dir(site_id: str) -> Path:
+    if not SITE_RE.fullmatch(site_id):
+        raise ValueError("Invalid site id")
+    return ROOT / "sites" / site_id
+
+
+def run(command: list[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 180) -> str:
+    result = subprocess.run(command, cwd=cwd, input=input_text, text=True, capture_output=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout)[-1500:])
+    return result.stdout[-12000:]
+
+
+def compose(site_id: str, args: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
+    directory = tenant_dir(site_id)
+    return run(["docker", "compose", "--env-file", str(directory / "tenant.env"), "-p", "wpsass-site-" + site_id[:12], "-f", str(directory / "compose.yaml"), *args], cwd=directory, input_text=input_text, timeout=timeout)
+
+
+def create_compose(site: dict, owner_email: str) -> None:
+    site_id = site["id"]
+    directory = tenant_dir(site_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    credentials = directory / "tenant.env"
+    if not credentials.exists():
+        db_password = secrets.token_urlsafe(36)
+        admin_password = secrets.token_urlsafe(36)
+        site_token = secrets.token_urlsafe(48)
+        credentials.write_text(f"DB_PASSWORD={db_password}\nADMIN_PASSWORD={admin_password}\nSITE_TOKEN={site_token}\n")
+        credentials.chmod(0o600)
+    if "SSO_SECRET" not in env_values_site(site_id):
+        secret = hmac.new(env_values()["WPSASS_PROVISIONER_TOKEN"].encode(), site_id.encode(), hashlib.sha256).hexdigest()
+        with credentials.open("a") as file:
+            file.write(f"SSO_SECRET={secret}\n")
+    slug = site["slug"]
+    if not re.fullmatch(r"[a-z0-9-]{1,63}", slug):
+        raise ValueError("Invalid slug")
+    routed_host = f"{slug}.it-sefako.com"
+    names = run(["docker", "ps", "--format", "{{.Names}}"]).splitlines()
+    for name in names:
+        if name.startswith("wpsass-site-" + site_id[:12] + "-"):
+            continue
+        labels = run(["docker", "inspect", name, "--format", "{{json .Config.Labels}}"])
+        if f"Host(`{routed_host}`)" in labels:
+            raise RuntimeError("Le sous-domaine est déjà utilisé par un autre projet")
+    (directory / "gateway.conf").write_text("""server {
+    listen 80;
+    server_name _;
+    client_max_body_size 32m;
+    location / {
+        proxy_pass http://wordpress:80;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+    }
+}
+""")
+    # This file has no secrets; values are loaded from tenant.env by Compose.
+    content = f'''services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.75
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${{DB_PASSWORD}}
+      MARIADB_ROOT_PASSWORD: ${{DB_PASSWORD}}
+    volumes:
+      - dbdata:/var/lib/mysql
+    networks: [private]
+  wordpress:
+    image: wordpress:php8.3-apache
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.5
+    depends_on: [db]
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${{DB_PASSWORD}}
+      WORDPRESS_DB_NAME: wordpress
+      WPSASS_SITE_ID: {site_id}
+      WPSASS_SSO_SECRET: ${{SSO_SECRET}}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('DISALLOW_FILE_EDIT', true);
+    volumes:
+      - wpdata:/var/www/html
+    networks: [private]
+  gateway:
+    image: nginx:alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on: [wordpress]
+    volumes:
+      - {directory}/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [private, proxy]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy_net
+      - traefik.http.routers.wpsass-site-{site_id[:12]}.rule=Host(`{slug}.it-sefako.com`)
+      - traefik.http.routers.wpsass-site-{site_id[:12]}.entrypoints=websecure
+      - traefik.http.routers.wpsass-site-{site_id[:12]}.tls=true
+      - traefik.http.routers.wpsass-site-{site_id[:12]}.tls.certresolver=myresolver
+      - traefik.http.routers.wpsass-site-{site_id[:12]}.service=wpsass-site-{site_id[:12]}
+      - traefik.http.services.wpsass-site-{site_id[:12]}.loadbalancer.server.port=80
+  cli:
+    image: wordpress:cli-php8.3
+    profiles: [tools]
+    user: "33:33"
+    depends_on: [db, wordpress]
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${{DB_PASSWORD}}
+      WORDPRESS_DB_NAME: wordpress
+    volumes:
+      - wpdata:/var/www/html
+    networks: [private]
+volumes:
+  dbdata: {{}}
+  wpdata: {{}}
+networks:
+  private: {{}}
+  proxy:
+    external: true
+    name: proxy_net
+'''
+    (directory / "compose.yaml").write_text(content)
+    (directory / "owner-email").write_text(owner_email)
+
+
+def wp(site_id: str, arguments: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
+    if len(arguments) > 40 or any(len(arg) > 100_000 or "\x00" in arg for arg in arguments):
+        raise ValueError("WP-CLI arguments too large")
+    return compose(site_id, ["run", "--rm", "-T", "--no-deps", "cli", "wp", *arguments], input_text=input_text, timeout=timeout)
+
+
+def elementor_page(site_id: str, slug: str, title: str, filename: str) -> str:
+    if not re.fullmatch(r"[a-z0-9-]{1,63}", slug) or len(title) > 160:
+        raise ValueError("Invalid page name")
+    root = (ROOT / "agents" / site_id).resolve()
+    source = (root / filename).resolve()
+    if root not in source.parents or not source.is_file() or source.stat().st_size > 65_000:
+        raise ValueError("Invalid Elementor document path")
+    document = json.loads(source.read_text())
+    content = document.get("content") if isinstance(document, dict) else document
+    if not isinstance(content, list):
+        raise ValueError("Elementor document must contain a content array")
+    payload = base64.b64encode(json.dumps(content, ensure_ascii=False).encode()).decode()
+    code = (
+        "$data=json_decode(base64_decode('" + payload + "'),true);"
+        "$old=get_page_by_path('" + slug + "');"
+        "$id=wp_insert_post(['ID'=>$old?$old->ID:0,'post_type'=>'page','post_status'=>'publish',"
+        "'post_name'=>'" + slug + "','post_title'=>base64_decode('" + base64.b64encode(title.encode()).decode() + "')]);"
+        "if(is_wp_error($id)){WP_CLI::error($id->get_error_message());}"
+        "update_post_meta($id,'_elementor_edit_mode','builder');"
+        "update_post_meta($id,'_elementor_data',wp_slash(wp_json_encode($data)));"
+        "update_post_meta($id,'_elementor_template_type','wp-page');"
+        "echo $id;"
+    )
+    output = wp(site_id, ["eval", code], timeout=180)
+    if slug == "accueil":
+        wp(site_id, ["option", "update", "show_on_front", "page"])
+        wp(site_id, ["option", "update", "page_on_front", output.strip().splitlines()[-1]])
+    wp(site_id, ["elementor", "flush-css", "--regenerate"], timeout=180)
+    return output
+
+
+def provision(job: dict) -> str:
+    site = job["site"]
+    site_id = site["id"]
+    create_compose(site, job["owner_email"])
+    api(f"/internal/sites/{site_id}/event", {"text": "Installation de WordPress"})
+    compose(site_id, ["up", "-d", "db", "wordpress", "gateway"], timeout=600)
+    for _ in range(30):
+        try:
+            wp(site_id, ["core", "version"], timeout=60)
+            break
+        except RuntimeError:
+            time.sleep(3)
+    else:
+        raise RuntimeError("WordPress files did not become ready")
+    credentials = env_values_site(site_id)
+    for attempt in range(20):
+        try:
+            wp(site_id, ["core", "is-installed"], timeout=60)
+            break
+        except RuntimeError:
+            try:
+                wp(site_id, ["core", "install", f"--url={site['url']}", f"--title={site['name']}", "--admin_user=siteowner", f"--admin_email={job['owner_email']}", f"--locale={site['language']}", "--skip-email", "--prompt=admin_password"], input_text=credentials["ADMIN_PASSWORD"] + "\n", timeout=180)
+                break
+            except RuntimeError:
+                if attempt == 19:
+                    raise
+                time.sleep(3)
+    api(f"/internal/sites/{site_id}/event", {"text": "Installation d’Elementor"})
+    wp(site_id, ["plugin", "install", "elementor", "--activate"], timeout=240)
+    wp(site_id, ["rewrite", "structure", "/%postname%/"], timeout=120)
+    container_id = compose(site_id, ["ps", "-q", "wordpress"]).strip()
+    run(["docker", "exec", container_id, "mkdir", "-p", "/var/www/html/wp-content/mu-plugins"])
+    run(["docker", "cp", str(Path(__file__).parent.parent / "wordpress" / "wpsass-sso.php"), container_id + ":/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
+    run(["docker", "exec", container_id, "chmod", "644", "/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
+    return "WordPress et Elementor sont installés."
+
+
+def env_values_site(site_id: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in (tenant_dir(site_id) / "tenant.env").read_text().splitlines() if "=" in line)
+
+
+def redact_site(text: str, site_id: str) -> str:
+    values = [env_values()["WPSASS_PROVISIONER_TOKEN"]]
+    try:
+        values.extend(env_values_site(site_id).values())
+    except (OSError, ValueError):
+        pass
+    for value in values:
+        if value and len(value) >= 16:
+            text = text.replace(value, "[redacted]")
+    return text
+
+
+class ToolHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            raw = self.rfile.readline(65536)
+            request = json.loads(raw)
+            site_id = request["site_id"]
+            expected = env_values_site(site_id)["SITE_TOKEN"]
+            if not hmac.compare_digest(str(request.get("token", "")), expected):
+                raise ValueError("Access denied")
+            if request.get("action") == "wp":
+                output = wp(site_id, request.get("args", []))
+            elif request.get("action") == "elementor":
+                output = elementor_page(site_id, *request.get("args", []))
+            else:
+                raise ValueError("Unsupported action")
+            if request.get("action") == "elementor" or (request.get("action") == "wp" and request.get("args", [""])[0] in {"post", "option", "plugin", "theme", "menu", "media", "eval", "eval-file"} and any(word in request.get("args", []) for word in {"create", "update", "delete", "install", "activate", "import", "eval"})):
+                try:
+                    api(f"/internal/sites/{site_id}/event", {"kind": "site_changed", "text": "Le site a été modifié"})
+                except Exception:
+                    pass
+            reply = {"exit_code": 0, "output": output}
+        except Exception as error:
+            reply = {"exit_code": 1, "output": str(error)[:1500]}
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+
+class ToolServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def start_tools() -> None:
+    SOCKET.parent.mkdir(parents=True, exist_ok=True)
+    if SOCKET.exists():
+        SOCKET.unlink()
+    server = ToolServer(str(SOCKET), ToolHandler)
+    SOCKET.chmod(0o666)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def build(job: dict) -> tuple[str, str | None, str, str]:
+    site = job["site"]
+    site_id = site["id"]
+    agent_dir = ROOT / "agents" / site_id
+    codex_home = ROOT / "codex" / site_id
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    codex_home.mkdir(parents=True, exist_ok=True)
+    os.chown(agent_dir, 10001, 10001)
+    os.chown(codex_home, 10001, 10001)
+    auth_file = codex_home / "auth.json"
+    if not auth_file.exists():
+        shutil.copyfile(CODEX_AUTH, auth_file)
+        os.chown(auth_file, 10001, 10001)
+        auth_file.chmod(0o600)
+    shutil.copyfile(Path(__file__).with_name("site_tool.py"), agent_dir / "site_tool.py")
+    os.chown(agent_dir / "site_tool.py", 10001, 10001)
+    schema = {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["done", "waiting_for_input"]},
+            "summary": {"type": "string"},
+            "questions": {"type": "array", "items": {"type": "string"}},
+            "checks": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["status", "summary", "questions", "checks"],
+    }
+    (agent_dir / "result.schema.json").write_text(json.dumps(schema))
+    ignore = agent_dir / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("site_tool.py\nresult.schema.json\n*.log\n.env\n.env.*\nauth.json\n")
+    if not (agent_dir / ".git").exists():
+        run(["git", "init", "-q", "-b", "main"], cwd=agent_dir)
+    run(["chown", "-R", "10001:10001", str(agent_dir)])
+    env = env_values_site(site_id)
+    message = ""
+    if job.get("payload", {}).get("message_id"):
+        message = "Traite la demande du client en conservant le site et ses exigences antérieures : " + job["payload"].get("message", "")
+    else:
+        message = f"Crée un site professionnel pour : {site['description']}"
+    prompt = f'''Tu es l'assistant constructeur du seul site WordPress {site['url']}.
+Nom : {site['name']}. Langue : {site['language']}.
+{message}
+Utilise Elementor GRATUIT. Accès WordPress : python3 /work/site_tool.py wp <arguments WP-CLI>.
+Pour créer une page Elementor, écris un JSON dans /work contenant une clé content (tableau des éléments Elementor), puis : python3 /work/site_tool.py elementor <slug> <titre> <nom-fichier.json>.
+Pour l'accueil, utilise le slug accueil. Tu peux créer pages, réglages, médias, thèmes et plugins via ces outils ; n'utilise pas Docker.
+Produis un site complet et original, vérifie les pages et le responsive avec les moyens disponibles.
+Si une information métier réelle manque ou une fonction annoncée n'a pas été vérifiée, pose une question précise sans l'inventer et rends status=waiting_for_input.
+Référence visuelle facultative, pour inspiration seulement : {job.get('reference_url') or 'aucune'}.
+Le travail doit être réellement enregistré dans WordPress avant d'annoncer qu'il est terminé.
+Termine par l'objet JSON demandé : status, summary, questions et checks. Ne marque done que si toutes les fonctions promises sont réellement opérationnelles et vérifiées.'''
+    command = ["docker", "run", "--rm", "--interactive", "--name", "wpsass-agent-" + job["id"][:12], "--label", "wpsass.agent=1", "--network", "wpsass-site-" + site_id[:12] + "_private", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "-v", f"{agent_dir}:/work", "-v", f"{codex_home}:/codex", "-v", f"{SOCKET}:/run/wpsass/tools.sock", "-v", f"{CODEX_BIN}:/usr/local/bin/codex:ro", "-v", f"{CODEX_BIN.parent / 'codex-code-mode-host'}:/usr/local/bin/codex-code-mode-host:ro", "-v", f"{CODEX_BIN.parent / 'codex-exec-server'}:/usr/local/bin/codex-exec-server:ro", "-e", "CODEX_HOME=/codex", "-e", f"WPSASS_SITE_ID={site_id}", "-e", "WPSASS_SITE_TOKEN", "-w", "/work", "wpsass-agent:local", "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--output-schema", "/work/result.schema.json"]
+    if job.get("thread_id"):
+        command.extend(["resume", job["thread_id"], "-"])
+    else:
+        command.append("-")
+    api(f"/internal/sites/{site_id}/event", {"text": "Création du site avec Codex"})
+    agent_environment = {**os.environ, "WPSASS_SITE_TOKEN": env["SITE_TOKEN"]}
+    result = subprocess.run(command, input=prompt, text=True, capture_output=True, timeout=1800, check=False, env=agent_environment)
+    log_dir = ROOT / "agent-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = log_dir / (job["id"] + ".jsonl")
+    captured = redact_site((result.stdout + "\n" + result.stderr)[-200_000:], site_id)
+    log.write_text(captured)
+    log.chmod(0o600)
+    thread_id = job.get("thread_id")
+    reply = ""
+    for line in result.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get("type") == "thread.started":
+            thread_id = item.get("thread_id")
+        if item.get("type") == "item.completed" and item.get("item", {}).get("type") == "agent_message":
+            reply = item["item"].get("text", "")
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout)[-1500:])
+    try:
+        home_id = wp(site_id, ["option", "get", "page_on_front"], timeout=60).strip()
+        if not home_id.isdigit() or int(home_id) <= 0:
+            raise RuntimeError("Codex did not set a WordPress home page")
+        elementor_data = wp(site_id, ["post", "meta", "get", home_id, "_elementor_data"], timeout=60)
+        if len(elementor_data.strip()) < 50:
+            raise RuntimeError("Codex did not create an Elementor home page")
+    except Exception as error:
+        raise RuntimeError(f"Site verification failed: {error}") from error
+    try:
+        result_data = json.loads(reply)
+        status = result_data["status"]
+        if status not in {"done", "waiting_for_input"}:
+            raise ValueError("Invalid completion status")
+        summary = result_data["summary"]
+        questions = result_data["questions"]
+        checks = result_data["checks"]
+        if not isinstance(checks, list) or not checks:
+            raise ValueError("Missing verification report")
+        if status == "waiting_for_input" and not questions:
+            raise ValueError("Missing question")
+        readable = summary + ("\n\n" + "\n".join(questions) if questions else "")
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("Codex did not return a valid completion report") from error
+    source_commit = commit_site_sources(agent_dir, site_id)
+    return redact_site(readable, site_id), thread_id, status, source_commit
+
+
+def commit_site_sources(agent_dir: Path, site_id: str) -> str:
+    ignore = agent_dir / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("site_tool.py\nresult.schema.json\n*.log\n.env\n.env.*\nauth.json\n")
+        os.chown(ignore, 10001, 10001)
+    secrets_to_check = [env_values()["WPSASS_PROVISIONER_TOKEN"], *env_values_site(site_id).values()]
+    for path in agent_dir.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"Source link not allowed: {path.name}")
+        if not path.is_file() or ".git" in path.parts or path.name in {"site_tool.py", "result.schema.json"}:
+            continue
+        if path.stat().st_size > 20_000_000:
+            raise RuntimeError(f"Source file too large for Git: {path.name}")
+        content = path.read_bytes()
+        if any(secret and len(secret) >= 16 and secret.encode() in content for secret in secrets_to_check):
+            raise RuntimeError(f"Secret found in source file: {path.name}")
+    command = ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "-v", f"{agent_dir}:/work", "-w", "/work", "wpsass-agent:local", "sh", "-lc", "git add -A && (git diff --cached --quiet || git -c user.name=Wpsass -c user.email=agent@wpsass.local commit -qm 'Update site sources') && git rev-parse HEAD"]
+    commit = run(command, timeout=180).strip().splitlines()[-1]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeError("Invalid site source commit")
+    return commit
+
+
+def verify_public_site(url: str) -> None:
+    """Require the real tenant hostname, a valid certificate and rendered HTML."""
+    last_error = ""
+    for _ in range(24):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "Wpsass-delivery-check/1", "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(request, timeout=15, context=ssl.create_default_context()) as response:
+                body = response.read(150_000).lower()
+                if response.status == 200 and b"<html" in body and b"elementor" in body:
+                    return
+                last_error = f"Unexpected published response: HTTP {response.status}"
+        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            last_error = str(error)
+        time.sleep(5)
+    raise RuntimeError(f"Published site TLS/content check failed: {last_error[:300]}")
+
+
+def heartbeat(job_id: str, done: threading.Event) -> None:
+    while not done.wait(20):
+        try:
+            api(f"/internal/jobs/{job_id}/heartbeat")
+        except Exception as error:
+            print(f"Job heartbeat failed: {error}", flush=True)
+
+
+def remove_orphan_agents() -> None:
+    ids = run(["docker", "ps", "-aq", "--filter", "label=wpsass.agent=1"]).splitlines()
+    for container_id in ids:
+        run(["docker", "rm", "-f", container_id], timeout=60)
+
+
+def main() -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    start_tools()
+    remove_orphan_agents()
+    while True:
+        try:
+            job = api("/internal/jobs/claim")
+            if not job:
+                time.sleep(3)
+                continue
+            finished = threading.Event()
+            beat = threading.Thread(target=heartbeat, args=(job["id"], finished), daemon=True)
+            beat.start()
+            try:
+                if job["kind"] == "provision":
+                    reply = provision(job)
+                    thread_id = None
+                    source_commit = None
+                elif job["kind"] == "build":
+                    reply, thread_id, completion_status, source_commit = build(job)
+                elif job["kind"] == "verify":
+                    verify_public_site(job["site"]["url"])
+                    reply = "Certificat HTTPS et page Elementor publics vérifiés."
+                    thread_id = None
+                    source_commit = None
+                else:
+                    raise ValueError("Unknown job type")
+                api("/internal/jobs/result", {"job_id": job["id"], "status": completion_status if job["kind"] == "build" else "done", "reply": reply, "thread_id": thread_id, "source_commit": source_commit})
+            except Exception as error:
+                safe_error = redact_site(str(error), job["site"]["id"])
+                print(f"Job {job['id']} failed: {safe_error[:1000]}", flush=True)
+                api("/internal/jobs/result", {"job_id": job["id"], "status": "failed", "error": safe_error[:1000]})
+            finally:
+                finished.set()
+                beat.join(timeout=2)
+        except Exception as error:
+            print(f"Provisioner error: {error}", flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

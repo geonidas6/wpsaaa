@@ -1,0 +1,174 @@
+const $ = (id) => document.getElementById(id);
+const pages = ["landing", "authView", "dashboardView", "createView", "studioView"];
+let account = null;
+let selectedSite = null;
+let sites = [];
+let eventStream = null;
+let pollTimer = null;
+let authMode = "signup";
+let pendingCreateKey = null;
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
+  if (!response.ok) {
+    let detail = `Erreur ${response.status}`;
+    try { const data = await response.json(); detail = typeof data.detail === "string" ? data.detail : detail; } catch {}
+    throw new Error(detail);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function show(page) {
+  pages.forEach((id) => { $(id).hidden = id !== page; });
+  $("publicNav").hidden = Boolean(account);
+  $("privateNav").hidden = !account;
+  $("accountEmail").textContent = account?.email || "";
+  if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); }
+  window.scrollTo({ top: 0 });
+}
+
+function humanStatus(status) {
+  return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté" })[status] || status;
+}
+
+function slugify(value) { return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 44) || "votre-site"; }
+function error(id, text) { $(id).textContent = text; $(id).hidden = !text; }
+
+function auth(mode) {
+  authMode = mode;
+  $("authTitle").textContent = mode === "signup" ? "Créer un compte" : "Heureux de vous revoir.";
+  $("authLead").textContent = mode === "signup" ? "Votre espace pour créer et faire évoluer vos sites." : "Retrouvez votre studio et vos sites.";
+  $("authSubmit").textContent = mode === "signup" ? "Créer mon compte" : "Se connecter";
+  $("authPassword").autocomplete = mode === "signup" ? "new-password" : "current-password";
+  $("authPassword").minLength = mode === "signup" ? 12 : 1;
+  $("authSwitch").replaceChildren(document.createTextNode(mode === "signup" ? "Déjà un compte ? " : "Nouveau sur Wpsass ? "));
+  const button = document.createElement("button"); button.type = "button"; button.textContent = mode === "signup" ? "Se connecter" : "Créer un compte";
+  button.onclick = () => auth(mode === "signup" ? "login" : "signup"); $("authSwitch").append(button);
+  error("authError", ""); show("authView");
+}
+
+async function dashboard() {
+  if (!account) return auth("signup");
+  show("dashboardView");
+  try { sites = await api("/api/sites"); renderSites(); } catch (e) { $("siteGrid").textContent = e.message; }
+}
+
+function renderSites() {
+  $("siteGrid").replaceChildren();
+  if (!sites.length) {
+    const empty = document.createElement("div"); empty.className = "empty-sites";
+    const title = document.createElement("h2"); title.textContent = "Votre prochain site commence ici.";
+    const line = document.createElement("p"); line.textContent = "Décrivez votre idée et regardez-la prendre vie.";
+    const button = document.createElement("button"); button.className = "button"; button.textContent = "Créer mon premier site ↗"; button.onclick = () => show("createView");
+    empty.append(title, line, button); $("siteGrid").append(empty); return;
+  }
+  sites.forEach((site) => {
+    const card = document.createElement("article"); card.className = "site-card"; card.tabIndex = 0;
+    const art = document.createElement("div"); art.className = "site-card-art"; art.textContent = site.name.slice(0, 1).toUpperCase();
+    const body = document.createElement("div"); body.className = "site-card-body";
+    const title = document.createElement("h3"); title.textContent = site.name;
+    const url = document.createElement("p"); url.textContent = site.url.replace("https://", "");
+    const pill = document.createElement("span"); pill.className = "status-pill"; pill.textContent = humanStatus(site.status);
+    body.append(title, url, pill); card.append(art, body);
+    card.onclick = () => openStudio(site.id); card.onkeydown = (event) => { if (event.key === "Enter") openStudio(site.id); };
+    $("siteGrid").append(card);
+  });
+}
+
+async function openStudio(id) {
+  try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  show("studioView"); updateStudio();
+  try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
+  eventStream = new EventSource(`/api/sites/${id}/events`);
+  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (data.kind === "site_changed" && !$("siteFrame").hidden) $("siteFrame").src = `${selectedSite.url}/?wpsass_preview=${Date.now()}`; refreshSite(); } catch {} };
+  pollTimer = setInterval(refreshSite, 4000);
+}
+
+async function refreshSite() {
+  if (!selectedSite) return;
+  try {
+    const site = await api(`/api/sites/${selectedSite.id}`);
+    if (site.revision !== selectedSite.revision || site.status !== selectedSite.status || site.stage !== selectedSite.stage) { selectedSite = site; updateStudio(); }
+    renderMessages(await api(`/api/sites/${site.id}/messages`));
+  } catch {}
+}
+
+function updateStudio() {
+  const site = selectedSite;
+  $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
+  $("retrySite").hidden = !["failed", "stopped"].includes(site.status);
+  $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
+  const ready = !["reserved", "provisioning"].includes(site.status);
+  $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
+  if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision))) {
+    $("siteFrame").src = `${site.url}/?wpsass_preview=${Date.now()}`;
+    $("siteFrame").dataset.revision = String(site.revision);
+    $("previewLabel").textContent = site.url.replace("https://", "");
+  }
+}
+
+function renderMessages(items) {
+  const box = $("chatMessages");
+  const current = box.dataset.last || "";
+  const last = items.at(-1)?.id || "";
+  if (current === last) return;
+  box.replaceChildren();
+  for (const msg of items) { const row = document.createElement("div"); row.className = `chat-message ${msg.role === "user" ? "user" : "assistant"}`; row.textContent = msg.content; box.append(row); }
+  if (!items.length) { const row = document.createElement("div"); row.className = "chat-message assistant"; row.textContent = "Bonjour ! Je prépare votre site. Dites-moi à tout moment ce que vous aimeriez changer."; box.append(row); }
+  box.dataset.last = last; box.scrollTop = box.scrollHeight;
+}
+
+document.addEventListener("click", async (event) => {
+  const action = event.target.closest("[data-action]")?.dataset.action;
+  if (action === "auth") auth("login");
+  if (action === "start") account ? show("createView") : auth("signup");
+  if (action === "new-site") show("createView");
+  if (action === "dashboard") dashboard();
+  if (action === "logout") { try { await api("/api/auth/logout", { method: "POST" }); } catch {} account = null; show("landing"); }
+});
+
+$("authForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); error("authError", "");
+  $("authSubmit").disabled = true;
+  try { account = await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("authEmail").value, password: $("authPassword").value }) }); await dashboard(); }
+  catch (e) { error("authError", e.message); }
+  finally { $("authSubmit").disabled = false; }
+});
+
+$("siteName").addEventListener("input", () => { $("slugPreview").textContent = `Adresse prévue : ${slugify($("siteName").value)}.it-sefako.com`; });
+$("createForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); error("createError", ""); $("createSubmit").disabled = true;
+  try {
+    pendingCreateKey ||= crypto.randomUUID();
+    const site = await api("/api/sites", { method: "POST", headers: { "Idempotency-Key": pendingCreateKey }, body: JSON.stringify({ name: $("siteName").value, description: $("siteDescription").value, language: $("siteLanguage").value, reference_url: $("referenceUrl").value || null }) });
+    pendingCreateKey = null;
+    $("createForm").reset(); openStudio(site.id);
+  } catch (e) { error("createError", e.message); } finally { $("createSubmit").disabled = false; }
+});
+$("messageForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); if (!selectedSite || !$("messageText").value.trim()) return;
+  const content = $("messageText").value.trim(); $("messageText").value = "";
+  try { await api(`/api/sites/${selectedSite.id}/messages`, { method: "POST", body: JSON.stringify({ content }) }); refreshSite(); }
+  catch (e) { $("messageText").value = content; alert(e.message); }
+});
+$("refreshPreview").onclick = () => { if (selectedSite && !$("siteFrame").hidden) $("siteFrame").src = `${selectedSite.url}/?wpsass_preview=${Date.now()}`; };
+$("retrySite").onclick = async () => { if (!selectedSite) return; try { selectedSite = await api(`/api/sites/${selectedSite.id}/retry`, { method: "POST" }); updateStudio(); } catch (e) { alert(e.message); } };
+$("openAdmin").onclick = async (event) => {
+  event.preventDefault();
+  if (!selectedSite) return;
+  const tab = window.open("about:blank", "_blank");
+  try { const ticket = await api(`/api/sites/${selectedSite.id}/wp-admin-ticket`, { method: "POST" }); if (tab) tab.location.href = ticket.url; else window.location.href = ticket.url; }
+  catch (e) { if (tab) tab.close(); alert(e.message); }
+};
+$("desktopTab").onclick = () => { $("previewArea").classList.remove("mobile"); $("desktopTab").classList.add("selected"); $("mobileTab").classList.remove("selected"); };
+$("mobileTab").onclick = () => { $("previewArea").classList.add("mobile"); $("mobileTab").classList.add("selected"); $("desktopTab").classList.remove("selected"); };
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (Recognition) {
+  const recognition = new Recognition(); recognition.lang = "fr-FR"; recognition.interimResults = false;
+  recognition.onresult = (event) => { $("messageText").value = `${$("messageText").value} ${event.results[0][0].transcript}`.trim(); $("messageText").focus(); };
+  recognition.onend = () => { $("voiceButton").classList.remove("recording"); $("voiceHint").textContent = ""; };
+  $("voiceButton").onclick = () => { recognition.lang = selectedSite?.language?.replace("_", "-") || "fr-FR"; recognition.start(); $("voiceButton").classList.add("recording"); $("voiceHint").textContent = "Écoute en cours…"; };
+} else { $("voiceButton").hidden = true; $("voiceHint").textContent = "Dictée indisponible sur ce navigateur"; }
+
+(async () => { try { account = await api("/api/me"); dashboard(); } catch { show("landing"); } })();

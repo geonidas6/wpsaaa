@@ -16,11 +16,8 @@ Le [dossier de conception](docs/CONCEPTION.md) fixe les décisions initiales. Le
 
 ## État du dépôt
 
-Conception initiale uniquement. Aucun service Wpsass, WordPress client ou route publique n'a encore été créé.
+Une première plateforme est déployée sur [wpsass.it-sefako.com](https://wpsass.it-sefako.com/). Elle comprend inscription et connexion, tableau de bord, création de sites, aperçu, conversation, dictée selon le navigateur, accès propriétaire à WordPress, API, PostgreSQL, provisionneur hôte et runner Codex CLI isolé par site. Les WordPress créés disposent d'une base, de volumes, d'un réseau privé et d'une passerelle Traefik distincts. Elementor gratuit est installé automatiquement.
 
-Le projet ADE nommé Wpsass conserve pour l'instant son workspace vide. ADE ne lit pas automatiquement `/opt/wpsass` : pour une reprise ultérieure par ADE, il faudra lui fournir ce dépôt, par exemple via son parcours d'import d'un dépôt GitHub existant. Ce transfert ne fait pas partie de la présente conception.
+Le [journal de livraison et de reprise](docs/REPRISE_ADE.md) indique les parcours réellement vérifiés, les composants installés hors Compose, les limites actuelles et les étapes restantes. Les sauvegardes chiffrées quotidiennes sont installées, mais la restauration en production n'est pas encore automatisée ni validée. Les inscriptions ne sont pas encore vérifiées par e-mail ; le modèle commercial et le transport SMTP restent à définir. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.
 
-## Décisions encore nécessaires avant la construction complète
-
-- Modèle commercial : gratuit, abonnement ou paiement par site ; le produit ne doit pas inventer une facturation.
-- Accès du provisionneur hôte à Docker et authentification privée de Codex CLI : procédure d'installation à valider sur l'hôte cible.
+Le projet ADE nommé Wpsass n'est pas synchronisé automatiquement avec `/opt/wpsass`. Aucun fichier ADE n'a été modifié. Pour une reprise ultérieure dans ADE, il faudra importer ce dépôt Git ou lui fournir un bundle Git ; les secrets de `/etc/wpsass`, les sauvegardes et les volumes clients restent sur l'hôte.
