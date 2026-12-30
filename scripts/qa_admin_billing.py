@@ -38,6 +38,8 @@ with sync_playwright() as playwright:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto("https://wpsass.it-sefako.com", wait_until="domcontentloaded")
         page.locator("#adminView:not([hidden])").wait_for()
+        page.locator("#codexQuota .codex-quota-window").first.wait_for()
+        assert "% restants" in page.locator("#codexQuota").inner_text()
         page.locator("[data-admin-tab=billing]").click()
         page.locator("input[name=trial_days]").wait_for()
         assert page.locator("input[name=trial_days]").input_value() == "7"
@@ -52,6 +54,11 @@ with sync_playwright() as playwright:
         assert page.evaluate("document.documentElement.scrollWidth") <= width
         assert not errors, errors
         print("admin_smtp_layout", label, "ok")
+        page.evaluate("profile()")
+        page.locator("#profileView:not([hidden])").wait_for()
+        assert page.locator("#profileEmail").input_value()
+        assert page.evaluate("document.documentElement.scrollWidth") <= width
+        print("admin_profile_quota", label, "ok")
         context.close()
     browser.close()
 '''

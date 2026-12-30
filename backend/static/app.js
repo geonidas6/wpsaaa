@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "siteManageView", "billingView", "adminView"];
+const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "siteManageView", "billingView", "profileView", "adminView"];
 let account = null;
 let selectedSite = null;
 let selections = [];
@@ -406,8 +406,36 @@ document.addEventListener("click", async (event) => {
   if (action === "new-site") show("createView");
   if (action === "dashboard") dashboard();
   if (action === "billing") billing();
+  if (action === "profile") profile();
   if (action === "admin") admin();
   if (action === "logout") { try { await api("/api/auth/logout", { method: "POST" }); } catch {} account = null; show("landing"); }
+});
+async function profile() {
+  if (!account) return auth("login");
+  show("profileView"); error("profileError", "");
+  account = await api("/api/me");
+  $("profileName").value = account.full_name || "";
+  $("profileEmail").value = account.email;
+  $("profilePhone").value = account.phone || "";
+  $("profileNotice").textContent = account.impersonating ? "Quittez l’impersonation pour modifier votre propre profil." : account.verification_required && !account.email_verified ? "Votre adresse e-mail doit être vérifiée pour créer un site." : "";
+  for (const field of document.querySelectorAll("#profileView input, #profileView button[type=submit]")) field.disabled = account.impersonating;
+}
+$("profileForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); error("profileError", "");
+  try {
+    const result = await api("/api/me/profile", { method: "PUT", body: JSON.stringify({ full_name: $("profileName").value, email: $("profileEmail").value, phone: $("profilePhone").value, current_password: $("profileCurrentPassword").value }) });
+    $("profileCurrentPassword").value = ""; account = await api("/api/me");
+    $("accountEmail").textContent = account.email;
+    $("profileNotice").textContent = result.email_changed && account.verification_required ? result.verification_sent ? "Profil enregistré. Vérifiez la nouvelle adresse e-mail avec le lien reçu." : "Profil enregistré. L’e-mail de vérification n’a pas pu être envoyé ; vous pourrez le redemander depuis Mes sites." : "Profil enregistré.";
+  } catch (e) { error("profileError", e.message); }
+});
+$("passwordForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); error("profileError", "");
+  if ($("passwordNew").value !== $("passwordConfirm").value) return error("profileError", "Les nouveaux mots de passe ne correspondent pas.");
+  try {
+    await api("/api/me/password", { method: "PUT", body: JSON.stringify({ current_password: $("passwordCurrent").value, new_password: $("passwordNew").value }) });
+    $("passwordForm").reset(); $("profileNotice").textContent = "Mot de passe modifié. Les autres sessions ont été déconnectées.";
+  } catch (e) { error("profileError", e.message); }
 });
 $("accountMenuButton").onclick = () => { const opened = $("privateNav").classList.toggle("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", String(opened)); };
 $("authHelp").onclick = () => auth("recover");
@@ -583,8 +611,33 @@ async function admin() {
     for (const [label, value] of [["Clients", metrics.users], ["Sites", metrics.sites], ["En ligne", metrics.published], ["En échec", metrics.failed], ["En attente", metrics.pending_jobs], ["En cours", metrics.running_jobs], ["Abonnements", metrics.active_subscriptions], ["Paiements", metrics.paid_payments]]) {
       const card = document.createElement("div"); const number = document.createElement("strong"); number.textContent = value; const name = document.createElement("span"); name.textContent = label; card.append(number, name); $("adminMetrics").append(card);
     }
+    await renderCodexQuota();
     await renderAdminTab();
   } catch (e) { error("adminError", e.message); }
+}
+async function renderCodexQuota() {
+  const box = $("codexQuota"); box.replaceChildren();
+  const title = document.createElement("h2"); title.textContent = "Quota Codex du serveur";
+  const refresh = document.createElement("button"); refresh.type = "button"; refresh.textContent = "Actualiser"; refresh.onclick = renderCodexQuota;
+  box.append(title, refresh);
+  try {
+    const data = await api("/api/admin/codex/usage");
+    const note = document.createElement("small");
+    note.textContent = data.updated_at ? `${data.stale ? "Dernier relevé disponible" : "Mis à jour"} le ${new Date(data.updated_at).toLocaleString("fr-FR")}` : "En attente du premier relevé Codex.";
+    box.append(note);
+    if (!data.windows.length) return;
+    const grid = document.createElement("div"); grid.className = "codex-quota-grid";
+    for (const window of data.windows) {
+      const card = document.createElement("div"); card.className = "codex-quota-window";
+      const label = document.createElement("strong");
+      label.textContent = window.duration_minutes === 10080 ? "Limite hebdomadaire" : window.duration_minutes >= 60 && window.duration_minutes % 60 === 0 ? `Limite sur ${window.duration_minutes / 60} h` : window.duration_minutes ? `Limite sur ${window.duration_minutes} min` : window.kind === "secondary" ? "Limite longue" : "Limite courte";
+      const percent = document.createElement("span"); percent.textContent = `${new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 }).format(window.remaining_percent)} % restants`;
+      const meter = document.createElement("meter"); meter.min = 0; meter.max = 100; meter.value = window.remaining_percent;
+      const reset = document.createElement("small"); reset.textContent = window.resets_at ? `Réinitialisation le ${new Date(window.resets_at * 1000).toLocaleString("fr-FR")}` : "Date de réinitialisation indisponible";
+      card.append(label, percent, meter, reset); grid.append(card);
+    }
+    box.append(grid);
+  } catch { const note = document.createElement("small"); note.textContent = "Limites Codex indisponibles pour le moment."; box.append(note); }
 }
 async function renderAdminTab() {
   $("adminDetail").hidden = true; $("adminDetail").classList.toggle("billing-admin", adminTab === "billing"); $("adminTable").replaceChildren();

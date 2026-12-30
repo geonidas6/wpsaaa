@@ -541,6 +541,8 @@ def remove_orphan_agents() -> None:
 
 def main() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
+    from codex_usage import publish_forever
+    threading.Thread(target=publish_forever, daemon=True).start()
     start_tools()
     remove_orphan_agents()
     sync_existing_credentials()

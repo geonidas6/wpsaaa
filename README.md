@@ -24,6 +24,54 @@ Chaque carte de site mène à une page de gestion avec sauvegardes chiffrées, h
 
 Dans l'aperçu du studio, « Sélectionner » permet de désigner jusqu'à cinq éléments Elementor, de rédiger une consigne pour chacun et d'envoyer le tout à Codex en une demande. Le repère visuel reste sur l'élément pendant la préparation. Le tiroir de consignes peut être fermé pour retrouver le grand aperçu. Les deux sites de recette installés ont reçu le pont de sélection ; un test navigateur réel a vérifié la sélection à 1440, 390 et 320 px sans déclencher de modification IA.
 
+Clients et admins disposent de « Mon profil » pour modifier leur nom, e-mail, téléphone et mot de passe. L'admin voit également les fenêtres de quota du compte Codex utilisé par le serveur, avec le pourcentage restant et la réinitialisation. Ces limites concernent le compte serveur partagé, pas un quota individuel par client.
+
 La vérification des adresses et la récupération de compte sont implémentées avec un SMTP optionnel configurable dans l'administration ; aucun serveur SMTP réel n'a encore été fourni ni testé. Les sauvegardes ne sont pas encore copiées hors de l'hôte. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.
 
 Le projet ADE nommé Wpsass n'est pas synchronisé automatiquement avec `/opt/wpsass`. Aucun fichier ADE n'a été modifié. Pour une reprise ultérieure dans ADE, il faudra importer ce dépôt Git ou lui fournir un bundle Git ; les secrets de `/etc/wpsass`, les sauvegardes et les volumes clients restent sur l'hôte.
+
+## Réinstaller sur un autre VPS (instance neuve)
+
+Cette procédure crée une **nouvelle instance vide** sur un VPS Linux avec Docker Engine, le plugin `docker compose`, Python 3, `cryptography` pour Python, systemd, Traefik et un accès Codex CLI authentifié. Elle suppose que `wpsass.it-sefako.com` et `*.it-sefako.com` pointent vers le nouveau serveur, que Traefik possède l'entrée `websecure`, le résolveur `myresolver` et le réseau externe `proxy_net`. Le code utilise actuellement ces noms et le chemin `/opt/wpsass` ; adapter les constantes, Compose et labels si l'environnement diffère.
+
+1. Transférer le dépôt Git (ou `/opt/wpsass-handoff.bundle`) et le placer dans `/opt/wpsass` :
+
+   ```bash
+   git clone /chemin/vers/wpsass-handoff.bundle /opt/wpsass
+   cd /opt/wpsass
+   docker network inspect proxy_net
+   docker build -t wpsass-agent:local -f host/agent.Dockerfile .
+   ```
+
+2. Créer les secrets privés. Générer des valeurs hexadécimales pour ne pas casser l'URL de connexion PostgreSQL. Ne jamais copier ce fichier dans Git ni dans un workspace ADE.
+
+   ```bash
+   install -d -m 700 /etc/wpsass /var/lib/wpsass
+   umask 077
+   printf 'WPSASS_DB_PASSWORD=%s\nWPSASS_PROVISIONER_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > /etc/wpsass/platform.env
+   chmod 600 /etc/wpsass/platform.env
+   ```
+
+3. Installer Codex CLI et connecter le compte utilisé pour les créations de sites. Le provisionneur attend actuellement le binaire dans `/root/.codex/packages/standalone/current/bin/codex` et l'authentification dans `/root/.codex/auth.json`. Vérifier ces deux chemins avant le démarrage. Installer également le module Python `cryptography` pour `/usr/bin/python3` ; le provisionneur et les sauvegardes en dépendent.
+
+4. Démarrer la plateforme, puis les services hôte :
+
+   ```bash
+   cd /opt/wpsass
+   docker compose --env-file /etc/wpsass/platform.env -p wpsass up -d --build
+   install -m 644 host/wpsass-provisioner.service host/wpsass-backup.service host/wpsass-backup.timer /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now wpsass-provisioner.service wpsass-backup.timer
+   curl -fsS https://wpsass.it-sefako.com/health
+   systemctl status wpsass-provisioner.service wpsass-backup.timer
+   ```
+
+5. Créer le premier compte depuis l'interface, puis lui attribuer le rôle administrateur depuis une console PostgreSQL locale autorisée. Remplacer l'adresse de l'exemple par celle du compte créé :
+
+   ```bash
+   docker compose --env-file /etc/wpsass/platform.env -p wpsass exec -T db psql -U wpsass -d wpsass -c "UPDATE users SET is_admin = true WHERE email = 'admin@example.com';"
+   ```
+
+   Configurer ensuite les offres, FedaPay et éventuellement le SMTP depuis l'administration. Sans paramètres SMTP, l'inscription continue. Vérifier la connexion, la création d'un site jetable, son URL HTTPS, l'aperçu, Elementor, le quota Codex de l'admin et une sauvegarde/restauration de recette avant ouverture.
+
+**Déplacer une instance existante** exige en plus PostgreSQL, tous les volumes Docker des tenants, `/var/lib/wpsass`, `/etc/wpsass/platform.env`, `/etc/wpsass/backup.key` et la même authentification Codex, avec arrêt des écritures pendant la copie. Le jeton du provisionneur doit rester identique : il sert aussi à chiffrer des données en base. Les archives restent actuellement sur le même hôte et il n'existe pas encore de restauration automatique complète de la plateforme sur un VPS neuf. Ne pas suivre la procédure d'instance vide pour déplacer des clients actifs sans un plan de migration et une restauration vérifiée.

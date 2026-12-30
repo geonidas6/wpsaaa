@@ -55,6 +55,8 @@ class User(Base):
     __tablename__ = "users"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(160), default="")
+    phone: Mapped[str] = mapped_column(String(40), default="")
     password_hash: Mapped[str] = mapped_column(Text)
     is_admin: Mapped[bool] = mapped_column(default=False)
     is_disabled: Mapped[bool] = mapped_column(default=False)
@@ -74,6 +76,13 @@ class SmtpSettings(Base):
     username: Mapped[str | None] = mapped_column(String(320), nullable=True)
     password_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
     sender: Mapped[str | None] = mapped_column(String(320), nullable=True)
+
+
+class CodexUsage(Base):
+    __tablename__ = "codex_usage"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    windows_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class AuthToken(Base):
@@ -244,6 +253,29 @@ class LoginIn(BaseModel):
 
 class EmailIn(BaseModel):
     email: EmailStr
+
+
+class ProfileIn(BaseModel):
+    full_name: str = Field(default="", max_length=160)
+    phone: str = Field(default="", max_length=40)
+    email: EmailStr
+    current_password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=12, max_length=256)
+
+
+class CodexWindowIn(BaseModel):
+    kind: str = Field(pattern="^(primary|secondary)$")
+    duration_minutes: int | None = Field(default=None, ge=1, le=20160)
+    remaining_percent: float = Field(ge=0, le=100)
+    resets_at: int | None = Field(default=None, ge=0)
+
+
+class CodexUsageIn(BaseModel):
+    windows: list[CodexWindowIn] = Field(max_length=2)
 
 
 class TokenIn(BaseModel):
@@ -559,6 +591,8 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at timestamptz"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_required boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at timestamptz"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name varchar(160) NOT NULL DEFAULT ''"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone varchar(40) NOT NULL DEFAULT ''"))
         await conn.execute(sql_text("UPDATE users SET trial_ends_at = now() + interval '7 days' WHERE trial_ends_at IS NULL AND is_admin = false"))
         await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS global_site_limit integer NOT NULL DEFAULT 3"))
         await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS max_backups_per_site integer NOT NULL DEFAULT 7"))
@@ -789,7 +823,55 @@ async def reset_password(data: ResetPasswordIn, request: Request, session: Annot
 @app.get("/api/me")
 async def me(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
     actor, user, login_session = identity
-    return {"id": user.id, "email": user.email, "is_admin": actor.is_admin, "impersonating": bool(login_session.impersonated_user_id), "actor_email": actor.email if login_session.impersonated_user_id else None, "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)}
+    return {"id": user.id, "email": user.email, "full_name": user.full_name, "phone": user.phone, "is_admin": actor.is_admin, "impersonating": bool(login_session.impersonated_user_id), "actor_email": actor.email if login_session.impersonated_user_id else None, "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)}
+
+
+@app.put("/api/me/profile")
+async def update_profile(data: ProfileIn, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, user, login_session = identity
+    if login_session.impersonated_user_id:
+        raise HTTPException(403, "Quittez l'impersonation pour modifier votre profil")
+    if not valid_password(data.current_password, actor.password_hash):
+        raise HTTPException(401, "Mot de passe actuel incorrect")
+    email = data.email.lower().strip()
+    if email != actor.email and await session.scalar(select(User.id).where(User.email == email)):
+        raise HTTPException(409, "Cette adresse e-mail est déjà utilisée")
+    actor.full_name = data.full_name.strip()
+    actor.phone = data.phone.strip()
+    email_changed = email != actor.email
+    if email_changed:
+        actor.email = email
+        smtp = await smtp_settings_row(session)
+        actor.verification_required = smtp_ready(smtp)
+        actor.email_verified_at = None
+        await session.execute(delete(AuthToken).where(AuthToken.user_id == actor.id, AuthToken.purpose == "verify"))
+    session.add(AuditEvent(actor_user_id=actor.id, action="profile_updated", target_user_id=actor.id))
+    await session.commit()
+    verification_sent = False
+    if email_changed and actor.verification_required:
+        try:
+            verification_sent = await issue_auth_email(actor, "verify", session)
+        except HTTPException:
+            pass
+    return {"ok": True, "email_changed": email_changed, "verification_sent": verification_sent}
+
+
+@app.put("/api/me/password")
+async def change_password(data: PasswordChangeIn, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, _, login_session = identity
+    if login_session.impersonated_user_id:
+        raise HTTPException(403, "Quittez l'impersonation pour modifier votre mot de passe")
+    if not valid_password(data.current_password, actor.password_hash):
+        raise HTTPException(401, "Mot de passe actuel incorrect")
+    if data.current_password == data.new_password:
+        raise HTTPException(422, "Choisissez un nouveau mot de passe différent")
+    actor.password_hash = hash_password(data.new_password)
+    await session.execute(delete(LoginSession).where(LoginSession.user_id == actor.id, LoginSession.id != login_session.id))
+    session.add(AuditEvent(actor_user_id=actor.id, action="password_changed", target_user_id=actor.id))
+    await session.commit()
+    return {"ok": True}
 
 
 @app.get("/api/billing")
@@ -1170,6 +1252,26 @@ async def events(site_id: str, request: Request, user: Annotated[User, Depends(c
 def provisioner_auth(x_provisioner_token: str | None = Header(default=None)):
     if not x_provisioner_token or not hmac.compare_digest(x_provisioner_token, PROVISIONER_TOKEN):
         raise HTTPException(403, "Accès refusé")
+
+
+@app.post("/internal/codex/usage")
+async def store_codex_usage(data: CodexUsageIn, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    row = await session.get(CodexUsage, 1)
+    if not row:
+        row = CodexUsage(id=1)
+        session.add(row)
+    row.windows_json = json.dumps([window.model_dump() for window in data.windows])
+    row.updated_at = now()
+    await session.commit()
+    return {"ok": True}
+
+
+@app.get("/api/admin/codex/usage")
+async def admin_codex_usage(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    row = await session.get(CodexUsage, 1)
+    return {"windows": json.loads(row.windows_json) if row else [],
+            "updated_at": row.updated_at.isoformat() if row else None,
+            "stale": not row or row.updated_at < now() - timedelta(minutes=3)}
 
 
 @app.post("/internal/backups/policy")
