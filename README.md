@@ -24,6 +24,8 @@ Chaque carte de site mène à une page de gestion avec sauvegardes chiffrées, h
 
 Dans l'aperçu du studio, « Sélectionner » permet de désigner jusqu'à cinq éléments Elementor, de rédiger une consigne pour chacun et d'envoyer le tout à Codex en une demande. Le repère visuel reste sur l'élément pendant la préparation. Le tiroir de consignes peut être fermé pour retrouver le grand aperçu. Les deux sites de recette installés ont reçu le pont de sélection ; un test navigateur réel a vérifié la sélection à 1440, 390 et 320 px sans déclencher de modification IA.
 
+Le sélecteur vise aussi les éléments HTML à l'intérieur d'un widget Elementor : un titre, un paragraphe ou un lien est encadré individuellement, tandis que l'identifiant du widget reste disponible pour que Codex retrouve sa source. Un test sur le site éditorial de recette vérifie que le contour et le sélecteur correspondent exactement au `h1` et au paragraphe choisis.
+
 Clients et admins disposent de « Mon profil » pour modifier leur nom, e-mail, téléphone et mot de passe. L'admin voit également les fenêtres de quota du compte Codex utilisé par le serveur, avec le pourcentage restant et la réinitialisation. Ces limites concernent le compte serveur partagé, pas un quota individuel par client.
 
 La vérification des adresses et la récupération de compte sont implémentées avec un SMTP optionnel configurable dans l'administration ; aucun serveur SMTP réel n'a encore été fourni ni testé. Les sauvegardes ne sont pas encore copiées hors de l'hôte. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.

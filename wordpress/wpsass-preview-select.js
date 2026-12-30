@@ -11,31 +11,42 @@
     layer.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;';
   }
   overlay.style.cssText += 'display:none;border:2px solid #087c70;background:rgba(8,124,112,.14);border-radius:5px;box-shadow:0 0 0 3px #fff8;box-sizing:border-box;';
+  overlay.setAttribute('data-wpsass-select-outline', '');
+  const outlineLabel = document.createElement('span');
+  outlineLabel.style.cssText = 'position:absolute;left:0;bottom:100%;padding:4px 7px;background:#087c70;color:#fff;border-radius:5px 5px 0 0;font:700 11px system-ui;white-space:nowrap;';
+  overlay.append(outlineLabel);
   badges.style.cssText += 'inset:0;';
   const send = (type, extra = {}) => token && parent.postMessage({ type, token, ...extra }, origin);
   const page = () => location.pathname;
   const clean = (value, length) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, length);
   const elementFor = (node) => {
     if (!(node instanceof Element) || node.closest('#wpadminbar')) return null;
-    return node.closest('.elementor-widget, .elementor-container, .e-con, .elementor-section') || node;
+    if (node.closest('[data-wpsass-select-outline]')) return null;
+    if (node.matches('path,use,svg,i,b,strong,em,u,small')) {
+      return node.closest('a,button,h1,h2,h3,h4,h5,h6,p,li,blockquote,figure') || node.parentElement;
+    }
+    return node;
   };
   const selectorFor = (element) => {
-    const elementor = element.closest('[data-id].elementor-element');
-    if (elementor && /^[a-zA-Z0-9_-]+$/.test(elementor.dataset.id || ''))
-      return `.elementor-element[data-id="${elementor.dataset.id}"]`;
     if (element.id && window.CSS?.escape) return `#${CSS.escape(element.id)}`;
     const parts = [];
-    for (let node = element; node && node !== document.body && parts.length < 6; node = node.parentElement) {
+    for (let node = element; node && node !== document.body && parts.length < 12; node = node.parentElement) {
+      if (node.id && window.CSS?.escape) { parts.unshift(`#${CSS.escape(node.id)}`); break; }
+      const elementorId = node.getAttribute('data-id');
+      if (node.classList.contains('elementor-element') && elementorId && /^[a-zA-Z0-9_-]+$/.test(elementorId)) {
+        parts.unshift(`.elementor-element[data-id="${elementorId}"]`);
+        break;
+      }
       const siblings = node.parentElement ? [...node.parentElement.children].filter(item => item.tagName === node.tagName) : [];
       const position = siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(node) + 1})` : '';
       parts.unshift(node.tagName.toLowerCase() + position);
-      if (node.id && window.CSS?.escape) { parts.unshift(`#${CSS.escape(node.id)}`); break; }
     }
     return parts.join(' > ');
   };
   const draw = (element) => {
     if (!selecting || !element) { overlay.style.display = 'none'; return; }
     const rect = element.getBoundingClientRect();
+    outlineLabel.textContent = ({h1:'Titre',h2:'Titre',h3:'Titre',p:'Texte',a:'Lien',button:'Bouton',img:'Image',section:'Section'})[element.tagName.toLowerCase()] || element.tagName.toLowerCase();
     Object.assign(overlay.style, { display: 'block', left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
   };
   const render = () => {

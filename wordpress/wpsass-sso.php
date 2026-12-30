@@ -118,5 +118,5 @@ add_filter('rest_authentication_errors', static function ($result) {
 });
 
 add_action('wp_enqueue_scripts', static function () {
-    wp_enqueue_script('wpsass-preview-select', content_url('/mu-plugins/wpsass-preview-select.js'), [], '1.0.1', true);
+    wp_enqueue_script('wpsass-preview-select', content_url('/mu-plugins/wpsass-preview-select.js'), [], '1.0.2', true);
 });
