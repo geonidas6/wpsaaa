@@ -30,16 +30,18 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 - Aperçu privé du site floral : page et ressources `wp-content` publiques refusées (403) ; propriétaire admis avec ticket temporaire à usage unique et cookie d'aperçu. L'accès WordPress propriétaire reste fonctionnel.
 - Job expiré repris une seule fois après perte de lease ; vérification HTTPS séparée du passage Codex. Les sources générées par site sont commitées dans leur dépôt Git privé, et l'empreinte du dernier commit est conservée dans PostgreSQL Wpsass.
 - Deux archives de tenants et une archive PostgreSQL centrale chiffrées créées ; intégrité relue et altération volontaire rejetée. Timer quotidien avec sept versions par composant.
+- Administration initiale publiée : vue clients/sites/tâches/audit, compte administrateur créé hors dépôt, impersonation réversible, suspension/réactivation vérifiées, accès admin refusé à un compte client. Les actions d'impersonation et les mutations de site sous impersonation sont journalisées.
 
 ## Fonctions à terminer avant ouverture générale
 
-1. Vérification des adresses e-mail, récupération de compte et transport SMTP réel ; le choix du fournisseur est attendu.
-2. Modèle commercial et contrôle des coûts IA ; aucun paiement ni abonnement Wpsass n'est inventé. La capacité de création est limitée à trois sites sur cet hôte.
+1. Vérification des adresses e-mail et récupération de compte. Les paramètres SMTP doivent pouvoir être fournis par l'utilisateur concerné, sans bloquer la progression s'ils manquent ; la portée exacte (plateforme, site client ou les deux) est à confirmer.
+2. Essai gratuit puis abonnements et contrôle des coûts IA. La durée d'essai, les prix et le prestataire de paiement sont en attente de décision ; aucun paiement réel n'est simulé. La capacité de création est limitée à trois sites sur cet hôte.
 3. Préparation isolée des révisions après publication. Les modifications d'un site déjà public sont actuellement visibles pendant le travail ; il faut une zone de recette et une promotion ciblée sans écraser les commandes WooCommerce.
 4. Sauvegardes hors hôte et restauration testée, notamment sans écraser des commandes WooCommerce récentes.
 5. Parcours WooCommerce de bout en bout, intégrations de paiement, e-mails, taxes et livraison selon données réelles.
 6. Téléversement des médias du client, transcription vocale indépendante du navigateur, contrôle qualité automatique complet, console opérateur, limites de stockage et supervision.
 7. Versions d'images épinglées, migrations SQL versionnées, tests de charge et de sécurité avant montée en capacité.
+8. Administration complète : plans et abonnements, actions de cycle de vie des sites, sauvegarde/restauration, supervision et gestion des incidents. La vue actuelle ne couvre qu'une première partie de ces opérations.
 
 Le contrôle de publication actuel vérifie l'accueil Elementor, puis le HTTPS et le HTML servi. Il ne prouve pas automatiquement toutes les fonctions métier du site. Codex doit retourner `waiting_for_input` quand une donnée essentielle manque.
 

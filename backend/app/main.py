@@ -53,6 +53,8 @@ class User(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(Text)
+    is_admin: Mapped[bool] = mapped_column(default=False)
+    is_disabled: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -62,6 +64,17 @@ class LoginSession(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    impersonated_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    actor_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    action: Mapped[str] = mapped_column(String(80))
+    target_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    target_site_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
 class LoginGuard(Base):
@@ -133,6 +146,10 @@ class SignupIn(BaseModel):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+
+
+class AdminUserUpdate(BaseModel):
+    disabled: bool
 
 
 class SiteIn(BaseModel):
@@ -228,6 +245,9 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("CREATE UNIQUE INDEX IF NOT EXISTS uq_site_request ON sites (user_id, request_key)"))
         await conn.execute(sql_text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_until timestamptz"))
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS source_commit varchar(40)"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_disabled boolean NOT NULL DEFAULT false"))
+        await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
         await conn.execute(sql_text("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE status = 'running' AND lease_until IS NULL"))
     yield
     await engine.dispose()
@@ -245,6 +265,15 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["X-Frame-Options"] = "DENY"
+    if request.method in {"POST", "PATCH", "PUT", "DELETE"} and (request.url.path == "/api/sites" or request.url.path.startswith("/api/sites/")):
+        token = request.cookies.get("wpsass_session")
+        if token:
+            async with Session() as audit_session:
+                login_session = await audit_session.scalar(select(LoginSession).where(LoginSession.token_hash == token_hash(token), LoginSession.expires_at > now()))
+                if login_session and login_session.impersonated_user_id:
+                    site_id = request.url.path.split("/")[3] if request.url.path.startswith("/api/sites/") else None
+                    audit_session.add(AuditEvent(actor_user_id=login_session.user_id, action=f"impersonated_{request.method.lower()}_{response.status_code}", target_user_id=login_session.impersonated_user_id, target_site_id=site_id[:36] if site_id else None))
+                    await audit_session.commit()
     return response
 
 
@@ -253,16 +282,27 @@ async def db():
         yield session
 
 
-async def current_user(session: Annotated[AsyncSession, Depends(db)], wpsass_session: str | None = Cookie(default=None)) -> User:
+async def session_identity(session: Annotated[AsyncSession, Depends(db)], wpsass_session: str | None = Cookie(default=None)) -> tuple[User, User, LoginSession]:
     if not wpsass_session:
         raise HTTPException(401, "Connexion requise")
-    stmt = select(User).join(LoginSession, LoginSession.user_id == User.id).where(
-        LoginSession.token_hash == token_hash(wpsass_session), LoginSession.expires_at > now()
-    )
-    user = await session.scalar(stmt)
-    if not user:
+    login_session = await session.scalar(select(LoginSession).where(LoginSession.token_hash == token_hash(wpsass_session), LoginSession.expires_at > now()))
+    if not login_session:
         raise HTTPException(401, "Session expirée")
-    return user
+    actor = await session.get(User, login_session.user_id)
+    if not actor or actor.is_disabled:
+        raise HTTPException(401, "Session expirée")
+    effective = await session.get(User, login_session.impersonated_user_id) if login_session.impersonated_user_id and actor.is_admin else actor
+    return actor, effective or actor, login_session
+
+
+async def current_user(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)]) -> User:
+    return identity[1]
+
+
+async def admin_actor(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)]) -> User:
+    if not identity[0].is_admin:
+        raise HTTPException(403, "Administration réservée")
+    return identity[0]
 
 
 async def owned_site(site_id: str, user: User, session: AsyncSession) -> Site:
@@ -327,7 +367,7 @@ async def login(data: LoginIn, request: Request, response: Response, session: An
     if guard and guard.blocked_until and guard.blocked_until > now():
         raise HTTPException(429, "Trop de tentatives. Réessayez plus tard")
     user = await session.scalar(select(User).where(User.email == email))
-    if not user or not valid_password(data.password, user.password_hash):
+    if not user or user.is_disabled or not valid_password(data.password, user.password_hash):
         if not guard:
             guard = LoginGuard(key=guard_key, failures=0, window_start=now())
             session.add(guard)
@@ -361,8 +401,9 @@ async def logout(request: Request, response: Response, session: Annotated[AsyncS
 
 
 @app.get("/api/me")
-async def me(user: Annotated[User, Depends(current_user)]):
-    return {"id": user.id, "email": user.email}
+async def me(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)]):
+    actor, user, login_session = identity
+    return {"id": user.id, "email": user.email, "is_admin": actor.is_admin, "impersonating": bool(login_session.impersonated_user_id), "actor_email": actor.email if login_session.impersonated_user_id else None}
 
 
 @app.get("/api/sites")
@@ -599,3 +640,113 @@ async def internal_event(site_id: str, data: dict, _: Annotated[None, Depends(pr
         session.add(Event(site_id=site_id, kind=kind, text=stage))
         await session.commit()
     return {"ok": True}
+
+
+@app.get("/api/admin/overview")
+async def admin_overview(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    return {
+        "users": await session.scalar(select(func.count(User.id))),
+        "sites": await session.scalar(select(func.count(Site.id))),
+        "published": await session.scalar(select(func.count(Site.id)).where(Site.status == "published")),
+        "failed": await session.scalar(select(func.count(Site.id)).where(Site.status == "failed")),
+        "pending_jobs": await session.scalar(select(func.count(Job.id)).where(Job.status == "pending")),
+        "running_jobs": await session.scalar(select(func.count(Job.id)).where(Job.status == "running")),
+    }
+
+
+@app.get("/api/admin/users")
+async def admin_users(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)], search: str = "", offset: int = 0):
+    query = select(User).order_by(User.created_at.desc()).offset(max(0, offset)).limit(100)
+    if search.strip():
+        query = query.where(User.email.ilike("%" + search.strip().replace("%", "\\%")[:100] + "%"))
+    rows = (await session.scalars(query)).all()
+    result = []
+    for user in rows:
+        count = await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))
+        result.append({"id": user.id, "email": user.email, "is_admin": user.is_admin, "is_disabled": user.is_disabled, "sites": count, "created_at": user.created_at.isoformat()})
+    return result
+
+
+@app.get("/api/admin/sites")
+async def admin_sites(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)], offset: int = 0):
+    rows = (await session.execute(select(Site, User.email).join(User, Site.user_id == User.id).order_by(Site.created_at.desc()).offset(max(0, offset)).limit(100))).all()
+    return [{**site_json(site), "owner_email": email} for site, email in rows]
+
+
+@app.patch("/api/admin/users/{user_id}")
+async def admin_update_user(user_id: str, data: AdminUserUpdate, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    target = await session.get(User, user_id)
+    if not target or target.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    target.is_disabled = data.disabled
+    session.add(AuditEvent(actor_user_id=actor.id, action="client_disabled" if data.disabled else "client_enabled", target_user_id=target.id))
+    await session.commit()
+    return {"id": target.id, "disabled": target.is_disabled}
+
+
+@app.get("/api/admin/sites/{site_id}")
+async def admin_site_detail(site_id: str, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    site = await session.get(Site, site_id)
+    if not site:
+        raise HTTPException(404, "Site introuvable")
+    owner = await session.get(User, site.user_id)
+    jobs = (await session.scalars(select(Job).where(Job.site_id == site.id).order_by(Job.created_at.desc()).limit(50))).all()
+    messages = (await session.scalars(select(Message).where(Message.site_id == site.id).order_by(Message.created_at.desc()).limit(50))).all()
+    session.add(AuditEvent(actor_user_id=actor.id, action="admin_view_site", target_site_id=site.id, target_user_id=owner.id))
+    await session.commit()
+    return {"site": site_json(site), "owner_email": owner.email,
+            "jobs": [{"id": job.id, "kind": job.kind, "status": job.status, "attempts": job.attempts, "created_at": job.created_at.isoformat()} for job in jobs],
+            "messages": [{"role": msg.role, "content": msg.content, "created_at": msg.created_at.isoformat()} for msg in reversed(messages)]}
+
+
+@app.get("/api/admin/audit")
+async def admin_audit(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    rows = (await session.scalars(select(AuditEvent).order_by(AuditEvent.created_at.desc()).limit(200))).all()
+    return [{"id": item.id, "actor_user_id": item.actor_user_id, "action": item.action, "target_user_id": item.target_user_id, "target_site_id": item.target_site_id, "created_at": item.created_at.isoformat()} for item in rows]
+
+
+@app.post("/api/admin/users/{user_id}/impersonate")
+async def admin_impersonate(user_id: str, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, _, login_session = identity
+    if not actor.is_admin:
+        raise HTTPException(403, "Administration réservée")
+    target = await session.get(User, user_id)
+    if not target or target.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    login_session.impersonated_user_id = target.id
+    session.add(AuditEvent(actor_user_id=actor.id, action="impersonate_start", target_user_id=target.id))
+    await session.commit()
+    return {"id": target.id, "email": target.email, "impersonating": True}
+
+
+@app.post("/api/admin/impersonation/stop")
+async def admin_stop_impersonation(request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, _, login_session = identity
+    if not actor.is_admin:
+        raise HTTPException(403, "Administration réservée")
+    if login_session.impersonated_user_id:
+        session.add(AuditEvent(actor_user_id=actor.id, action="impersonate_stop", target_user_id=login_session.impersonated_user_id))
+        login_session.impersonated_user_id = None
+        await session.commit()
+    return {"id": actor.id, "email": actor.email, "impersonating": False}
+
+
+@app.post("/api/admin/sites/{site_id}/retry")
+async def admin_retry_site(site_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await session.get(Site, site_id)
+    if not site:
+        raise HTTPException(404, "Site introuvable")
+    latest = await session.scalar(select(Job).where(Job.site_id == site.id).order_by(Job.created_at.desc()).limit(1))
+    if not latest or latest.status != "failed":
+        raise HTTPException(409, "Aucune tâche échouée à reprendre")
+    latest.status = "pending"
+    site.status = "reviewing" if latest.kind == "verify" else ("provisioning" if latest.kind == "provision" else "building")
+    site.last_error = None
+    session.add(AuditEvent(actor_user_id=actor.id, action="admin_retry_site", target_site_id=site.id, target_user_id=site.user_id))
+    session.add(Event(site_id=site.id, kind="stage", text="Reprise par l'administration"))
+    await session.commit()
+    return site_json(site)

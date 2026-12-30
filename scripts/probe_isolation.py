@@ -38,3 +38,5 @@ for path, method, data in checks:
     code = request(path, method, data)
     print(method, path.rsplit("/", 1)[-1], code)
     assert code == 404
+assert request("/api/admin/overview") == 403
+print("admin_denied", True)

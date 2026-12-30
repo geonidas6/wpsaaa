@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const pages = ["landing", "authView", "dashboardView", "createView", "studioView"];
+const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "adminView"];
 let account = null;
 let selectedSite = null;
 let sites = [];
@@ -7,6 +7,7 @@ let eventStream = null;
 let pollTimer = null;
 let authMode = "signup";
 let pendingCreateKey = null;
+let adminTab = "users";
 
 async function api(path, options = {}) {
   const response = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
@@ -23,6 +24,9 @@ function show(page) {
   $("publicNav").hidden = Boolean(account);
   $("privateNav").hidden = !account;
   $("accountEmail").textContent = account?.email || "";
+  $("adminNav").hidden = !account?.is_admin;
+  $("impersonationBar").hidden = !account?.impersonating;
+  $("impersonationText").textContent = account?.impersonating ? `Vous voyez le compte ${account.email} en tant que ${account.actor_email}. Toutes les actions sont tracées.` : "";
   if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); }
   window.scrollTo({ top: 0 });
 }
@@ -135,13 +139,14 @@ document.addEventListener("click", async (event) => {
   if (action === "start") account ? show("createView") : auth("signup");
   if (action === "new-site") show("createView");
   if (action === "dashboard") dashboard();
+  if (action === "admin") admin();
   if (action === "logout") { try { await api("/api/auth/logout", { method: "POST" }); } catch {} account = null; show("landing"); }
 });
 
 $("authForm").addEventListener("submit", async (event) => {
   event.preventDefault(); error("authError", "");
   $("authSubmit").disabled = true;
-  try { account = await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("authEmail").value, password: $("authPassword").value }) }); await dashboard(); }
+  try { await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("authEmail").value, password: $("authPassword").value }) }); account = await api("/api/me"); account.is_admin && !account.impersonating ? await admin() : await dashboard(); }
   catch (e) { error("authError", e.message); }
   finally { $("authSubmit").disabled = false; }
 });
@@ -174,6 +179,64 @@ $("openAdmin").onclick = async (event) => {
 $("desktopTab").onclick = () => { $("previewArea").classList.remove("mobile"); $("desktopTab").classList.add("selected"); $("mobileTab").classList.remove("selected"); };
 $("mobileTab").onclick = () => { $("previewArea").classList.add("mobile"); $("mobileTab").classList.add("selected"); $("desktopTab").classList.remove("selected"); };
 
+function adminCell(textValue) { const cell = document.createElement("span"); cell.textContent = textValue ?? "—"; return cell; }
+async function admin() {
+  if (!account?.is_admin) return dashboard();
+  show("adminView"); error("adminError", "");
+  try {
+    const metrics = await api("/api/admin/overview");
+    $("adminMetrics").replaceChildren();
+    for (const [label, value] of [["Clients", metrics.users], ["Sites", metrics.sites], ["En ligne", metrics.published], ["En échec", metrics.failed], ["En attente", metrics.pending_jobs], ["En cours", metrics.running_jobs]]) {
+      const card = document.createElement("div"); const number = document.createElement("strong"); number.textContent = value; const name = document.createElement("span"); name.textContent = label; card.append(number, name); $("adminMetrics").append(card);
+    }
+    await renderAdminTab();
+  } catch (e) { error("adminError", e.message); }
+}
+async function renderAdminTab() {
+  $("adminDetail").hidden = true; $("adminTable").replaceChildren();
+  document.querySelectorAll("[data-admin-tab]").forEach((tab) => tab.classList.toggle("selected", tab.dataset.adminTab === adminTab));
+  $("adminSearch").hidden = adminTab !== "users";
+  try {
+    if (adminTab === "users") {
+      const users = await api(`/api/admin/users?search=${encodeURIComponent($("adminSearch").value)}`);
+      for (const user of users) {
+        const row = document.createElement("div"); row.className = "admin-row";
+        row.append(adminCell(user.email), adminCell(user.is_admin ? "Administrateur" : (user.is_disabled ? "Suspendu" : "Client")), adminCell(`${user.sites} site(s)`), adminCell(new Date(user.created_at).toLocaleDateString("fr-FR")));
+        if (!user.is_admin) { const actions = document.createElement("div"); actions.className = "admin-actions"; const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } }; const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } }; actions.append(button, toggle); row.append(actions); }
+        $("adminTable").append(row);
+      }
+    } else if (adminTab === "sites") {
+      const rows = await api("/api/admin/sites");
+      for (const site of rows) {
+        const row = document.createElement("div"); row.className = "admin-row";
+        row.append(adminCell(site.name), adminCell(site.owner_email), adminCell(humanStatus(site.status)), adminCell(site.url));
+        const button = document.createElement("button"); button.type = "button"; button.textContent = "Détails"; button.onclick = () => adminSiteDetail(site.id); row.append(button); $("adminTable").append(row);
+      }
+    } else {
+      const entries = await api("/api/admin/audit");
+      for (const entry of entries) { const row = document.createElement("div"); row.className = "admin-row"; row.append(adminCell(new Date(entry.created_at).toLocaleString("fr-FR")), adminCell(entry.action), adminCell(entry.actor_user_id), adminCell(entry.target_user_id || entry.target_site_id)); $("adminTable").append(row); }
+    }
+    if (!$("adminTable").children.length) $("adminTable").textContent = "Aucun résultat.";
+  } catch (e) { error("adminError", e.message); }
+}
+async function adminSiteDetail(id) {
+  try {
+    const data = await api(`/api/admin/sites/${id}`); const panel = $("adminDetail"); panel.replaceChildren(); panel.hidden = false;
+    const title = document.createElement("h2"); title.textContent = `${data.site.name} · ${humanStatus(data.site.status)}`;
+    const owner = document.createElement("p"); owner.textContent = `${data.owner_email} · ${data.site.url} · révision ${data.site.revision}`;
+    panel.append(title, owner);
+    const jobsTitle = document.createElement("h3"); jobsTitle.textContent = "Tâches"; panel.append(jobsTitle);
+    for (const job of data.jobs) { const line = document.createElement("p"); line.textContent = `${job.kind} · ${job.status} · ${job.attempts} tentative(s)`; panel.append(line); }
+    if (data.jobs[0]?.status === "failed") { const retry = document.createElement("button"); retry.type = "button"; retry.textContent = "Relancer la tâche"; retry.onclick = async () => { try { await api(`/api/admin/sites/${id}/retry`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(retry); }
+    const messagesTitle = document.createElement("h3"); messagesTitle.textContent = "Conversation récente"; panel.append(messagesTitle);
+    for (const msg of data.messages) { const line = document.createElement("p"); line.textContent = `${msg.role} : ${msg.content}`; panel.append(line); }
+  } catch (e) { error("adminError", e.message); }
+}
+document.querySelectorAll("[data-admin-tab]").forEach((button) => button.onclick = () => { adminTab = button.dataset.adminTab; renderAdminTab(); });
+$("adminRefresh").onclick = admin;
+$("adminSearch").oninput = () => { if (adminTab === "users") renderAdminTab(); };
+$("stopImpersonation").onclick = async () => { try { await api("/api/admin/impersonation/stop", { method: "POST" }); account = await api("/api/me"); await admin(); } catch (e) { alert(e.message); } };
+
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 if (Recognition) {
   const recognition = new Recognition(); recognition.lang = "fr-FR"; recognition.interimResults = false;
@@ -182,4 +245,4 @@ if (Recognition) {
   $("voiceButton").onclick = () => { recognition.lang = selectedSite?.language?.replace("_", "-") || "fr-FR"; recognition.start(); $("voiceButton").classList.add("recording"); $("voiceHint").textContent = "Écoute en cours…"; };
 } else { $("voiceButton").hidden = true; $("voiceHint").textContent = "Dictée indisponible sur ce navigateur"; }
 
-(async () => { try { account = await api("/api/me"); dashboard(); } catch { show("landing"); } })();
+(async () => { try { account = await api("/api/me"); account.is_admin && !account.impersonating ? admin() : dashboard(); } catch { show("landing"); } })();
