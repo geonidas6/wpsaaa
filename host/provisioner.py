@@ -276,7 +276,22 @@ def provision(job: dict) -> str:
     run(["docker", "cp", str(Path(__file__).parent.parent / "wordpress" / "wpsass-sso.php"), container_id + ":/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
     run(["docker", "exec", container_id, "chmod", "644", "/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
     wp(site_id, ["option", "update", "wpsass_published", "0"])
+    api(f"/internal/sites/{site_id}/admin-credentials", {"username": "siteowner", "password": credentials["ADMIN_PASSWORD"]})
     return "WordPress et Elementor sont installés."
+
+
+def sync_existing_credentials() -> None:
+    sites_dir = ROOT / "sites"
+    if not sites_dir.exists():
+        return
+    for directory in sites_dir.iterdir():
+        if not SITE_RE.fullmatch(directory.name) or not (directory / "tenant.env").exists():
+            continue
+        try:
+            password = env_values_site(directory.name)["ADMIN_PASSWORD"]
+            api(f"/internal/sites/{directory.name}/admin-credentials", {"username": "siteowner", "password": password})
+        except Exception as error:
+            print(f"Credential sync failed for site {directory.name}: {error}", flush=True)
 
 
 def env_values_site(site_id: str) -> dict[str, str]:
@@ -514,6 +529,7 @@ def main() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
     start_tools()
     remove_orphan_agents()
+    sync_existing_credentials()
     while True:
         try:
             job = api("/internal/jobs/claim")

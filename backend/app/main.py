@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -102,6 +103,7 @@ class Site(Base):
     revision: Mapped[int] = mapped_column(Integer, default=0)
     source_commit: Mapped[str | None] = mapped_column(String(40), nullable=True)
     resume_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    admin_credentials_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
     request_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -174,6 +176,11 @@ class JobResult(BaseModel):
     source_commit: str | None = None
 
 
+class SiteCredentialsIn(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=10, max_length=256)
+
+
 def hash_password(password: str, *, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
     digest = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
@@ -198,6 +205,19 @@ def sso_secret(site_id: str) -> str:
 
 def preview_secret(site_id: str) -> str:
     return hmac.new(sso_secret(site_id).encode(), b"preview", hashlib.sha256).hexdigest()
+
+
+def encrypt_site_credentials(site_id: str, username: str, password: str) -> str:
+    key = hashlib.sha256((PROVISIONER_TOKEN + ":wp-admin-credentials").encode()).digest()
+    nonce = secrets.token_bytes(12)
+    payload = json.dumps({"username": username, "password": password}).encode()
+    return base64.urlsafe_b64encode(nonce + AESGCM(key).encrypt(nonce, payload, site_id.encode())).decode()
+
+
+def decrypt_site_credentials(site_id: str, encrypted: str) -> dict:
+    key = hashlib.sha256((PROVISIONER_TOKEN + ":wp-admin-credentials").encode()).digest()
+    raw = base64.urlsafe_b64decode(encrypted)
+    return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], site_id.encode()))
 
 
 def slugify(name: str) -> str:
@@ -248,6 +268,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_until timestamptz"))
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS source_commit varchar(40)"))
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS resume_status varchar(32)"))
+        await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS admin_credentials_ciphertext text"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_disabled boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
@@ -482,6 +503,19 @@ async def wp_admin_ticket(site_id: str, request: Request, user: Annotated[User, 
     return {"url": f"https://{site.slug}.it-sefako.com/?wpsass_sso={payload}.{signature}"}
 
 
+@app.post("/api/sites/{site_id}/admin-credentials")
+async def reveal_site_credentials(site_id: str, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, user, _ = identity
+    site = await owned_site(site_id, user, session)
+    if not site.admin_credentials_ciphertext:
+        raise HTTPException(409, "Les identifiants WordPress ne sont pas encore disponibles")
+    credentials = decrypt_site_credentials(site.id, site.admin_credentials_ciphertext)
+    session.add(AuditEvent(actor_user_id=actor.id, action="wordpress_credentials_revealed", target_user_id=user.id, target_site_id=site.id))
+    await session.commit()
+    return Response(content=json.dumps({"url": f"{site_json(site)['url']}/wp-admin/", **credentials}), media_type="application/json", headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
 @app.post("/api/sites/{site_id}/preview-ticket")
 async def site_preview_ticket(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
@@ -545,6 +579,16 @@ async def events(site_id: str, request: Request, user: Annotated[User, Depends(c
 def provisioner_auth(x_provisioner_token: str | None = Header(default=None)):
     if not x_provisioner_token or not hmac.compare_digest(x_provisioner_token, PROVISIONER_TOKEN):
         raise HTTPException(403, "Accès refusé")
+
+
+@app.post("/internal/sites/{site_id}/admin-credentials")
+async def store_site_credentials(site_id: str, data: SiteCredentialsIn, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    site = await session.get(Site, site_id)
+    if not site:
+        raise HTTPException(404, "Site introuvable")
+    site.admin_credentials_ciphertext = encrypt_site_credentials(site_id, data.username, data.password)
+    await session.commit()
+    return {"ok": True}
 
 
 @app.post("/internal/jobs/claim")

@@ -21,13 +21,14 @@ async function api(path, options = {}) {
 
 function show(page) {
   pages.forEach((id) => { $(id).hidden = id !== page; });
+  $("privateNav").classList.remove("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", "false");
   $("publicNav").hidden = Boolean(account);
   $("privateNav").hidden = !account;
   $("accountEmail").textContent = account?.email || "";
   $("adminNav").hidden = !account?.is_admin;
   $("impersonationBar").hidden = !account?.impersonating;
   $("impersonationText").textContent = account?.impersonating ? `Vous voyez le compte ${account.email} en tant que ${account.actor_email}. Toutes les actions sont tracées.` : "";
-  if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); }
+  if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); setAssistantOpen(false); }
   window.scrollTo({ top: 0 });
 }
 
@@ -81,6 +82,7 @@ function renderSites() {
 
 async function openStudio(id) {
   try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  setAssistantOpen(false);
   show("studioView"); updateStudio();
   try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
   eventStream = new EventSource(`/api/sites/${id}/events`);
@@ -101,6 +103,8 @@ function updateStudio() {
   const site = selectedSite;
   $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
   $("retrySite").hidden = !["failed", "stopped"].includes(site.status);
+  $("showCredentials").hidden = ["reserved", "provisioning"].includes(site.status);
+  $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Assistant · réponse attendue" : "Assistant";
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
   const ready = !["reserved", "provisioning", "stopped", "stopping", "starting"].includes(site.status);
   $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
@@ -108,6 +112,16 @@ function updateStudio() {
     refreshPreview();
     $("previewLabel").textContent = site.url.replace("https://", "");
   }
+}
+
+function setAssistantOpen(open) {
+  $("studioLayout").classList.toggle("drawer-open", open);
+  $("assistantToggle").setAttribute("aria-expanded", String(open));
+  $("assistantToggle").setAttribute("aria-label", open ? "Fermer l’assistant" : "Ouvrir l’assistant");
+  $("chatDrawer").setAttribute("aria-hidden", String(!open));
+  $("chatDrawer").inert = !open;
+  $("chatBackdrop").hidden = !open;
+  if (open) $("messageText").focus();
 }
 
 async function refreshPreview() {
@@ -142,6 +156,7 @@ document.addEventListener("click", async (event) => {
   if (action === "admin") admin();
   if (action === "logout") { try { await api("/api/auth/logout", { method: "POST" }); } catch {} account = null; show("landing"); }
 });
+$("accountMenuButton").onclick = () => { const opened = $("privateNav").classList.toggle("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", String(opened)); };
 
 $("authForm").addEventListener("submit", async (event) => {
   event.preventDefault(); error("authError", "");
@@ -176,6 +191,22 @@ $("openAdmin").onclick = async (event) => {
   try { const ticket = await api(`/api/sites/${selectedSite.id}/wp-admin-ticket`, { method: "POST" }); if (tab) tab.location.href = ticket.url; else window.location.href = ticket.url; }
   catch (e) { if (tab) tab.close(); alert(e.message); }
 };
+$("assistantToggle").onclick = () => setAssistantOpen($("assistantToggle").getAttribute("aria-expanded") !== "true");
+$("closeAssistant").onclick = () => setAssistantOpen(false);
+$("chatBackdrop").onclick = () => setAssistantOpen(false);
+document.addEventListener("keydown", (event) => { if (event.key === "Escape" && $("studioLayout").classList.contains("drawer-open")) setAssistantOpen(false); });
+$("showCredentials").onclick = async () => {
+  if (!selectedSite) return;
+  try {
+    const credentials = await api(`/api/sites/${selectedSite.id}/admin-credentials`, { method: "POST" });
+    $("credentialUrl").value = credentials.url; $("credentialUser").value = credentials.username;
+    $("credentialPassword").value = credentials.password; $("credentialPassword").type = "password";
+    $("togglePassword").textContent = "Afficher le mot de passe"; $("credentialsDialog").showModal();
+  } catch (e) { alert(e.message); }
+};
+$("togglePassword").onclick = () => { const field = $("credentialPassword"); field.type = field.type === "password" ? "text" : "password"; $("togglePassword").textContent = field.type === "password" ? "Afficher le mot de passe" : "Masquer le mot de passe"; };
+$("copyPassword").onclick = async () => { try { await navigator.clipboard.writeText($("credentialPassword").value); $("copyPassword").textContent = "Copié"; setTimeout(() => { $("copyPassword").textContent = "Copier"; }, 1800); } catch { alert("Copie indisponible sur ce navigateur"); } };
+$("credentialsDialog").addEventListener("close", () => { $("credentialUrl").value = ""; $("credentialUser").value = ""; $("credentialPassword").value = ""; $("credentialPassword").type = "password"; });
 $("desktopTab").onclick = () => { $("previewArea").classList.remove("mobile"); $("desktopTab").classList.add("selected"); $("mobileTab").classList.remove("selected"); };
 $("mobileTab").onclick = () => { $("previewArea").classList.add("mobile"); $("mobileTab").classList.add("selected"); $("desktopTab").classList.remove("selected"); };
 
