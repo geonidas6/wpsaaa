@@ -544,6 +544,26 @@ def main() -> None:
                     reply = "Certificat HTTPS et page Elementor publics vérifiés."
                     thread_id = None
                     source_commit = None
+                elif job["kind"] == "stop":
+                    compose(job["site"]["id"], ["stop", "gateway", "wordpress", "db"], timeout=300)
+                    reply = "Les conteneurs du site sont arrêtés ; les données sont conservées."
+                    thread_id = None
+                    source_commit = None
+                elif job["kind"] == "start":
+                    compose(job["site"]["id"], ["up", "-d", "db", "wordpress", "gateway"], timeout=600)
+                    for attempt in range(20):
+                        try:
+                            wp(job["site"]["id"], ["core", "is-installed"], timeout=60)
+                            break
+                        except RuntimeError:
+                            if attempt == 19:
+                                raise
+                            time.sleep(3)
+                    if job["site"].get("resume_status") == "published":
+                        verify_public_site(job["site"]["url"])
+                    reply = "Les conteneurs du site sont redémarrés et WordPress répond."
+                    thread_id = None
+                    source_commit = None
                 else:
                     raise ValueError("Unknown job type")
                 api("/internal/jobs/result", {"job_id": job["id"], "status": completion_status if job["kind"] == "build" else "done", "reply": reply, "thread_id": thread_id, "source_commit": source_commit})

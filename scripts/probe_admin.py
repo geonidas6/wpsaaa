@@ -2,6 +2,7 @@
 import http.cookiejar
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,3 +50,30 @@ try:
 finally:
     call(f"/api/admin/users/{account['user_id']}", {"disabled": False}, method="PATCH")
 print("admin_login", True, "overview", True, "impersonation", True, "audit", True, "suspend_restore", True)
+if "--lifecycle" in sys.argv:
+    site_id = account["site_id"]
+    call(f"/api/admin/sites/{site_id}/stop", {})
+    for _ in range(25):
+        state = call(f"/api/admin/sites/{site_id}")["site"]["status"]
+        if state == "stopped":
+            break
+        time.sleep(2)
+    assert state == "stopped", state
+    call(f"/api/admin/sites/{site_id}/start", {})
+    for _ in range(35):
+        state = call(f"/api/admin/sites/{site_id}")["site"]["status"]
+        if state == "waiting_for_input":
+            break
+        time.sleep(2)
+    assert state == "waiting_for_input", state
+    print("site_stop_start", True)
+if "--retry-start" in sys.argv:
+    site_id = account["site_id"]
+    call(f"/api/admin/sites/{site_id}/retry", {})
+    for _ in range(35):
+        state = call(f"/api/admin/sites/{site_id}")["site"]["status"]
+        if state == "waiting_for_input":
+            break
+        time.sleep(2)
+    assert state == "waiting_for_input", state
+    print("site_start_retry", True)

@@ -101,6 +101,7 @@ class Site(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     revision: Mapped[int] = mapped_column(Integer, default=0)
     source_commit: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    resume_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     request_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -231,6 +232,7 @@ def site_json(site: Site) -> dict:
         "language": site.language, "status": site.status, "stage": site.current_stage,
         "revision": site.revision, "error": site.last_error,
         "source_commit": site.source_commit,
+        "resume_status": site.resume_status,
         "created_at": site.created_at.isoformat(),
     }
 
@@ -245,6 +247,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("CREATE UNIQUE INDEX IF NOT EXISTS uq_site_request ON sites (user_id, request_key)"))
         await conn.execute(sql_text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_until timestamptz"))
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS source_commit varchar(40)"))
+        await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS resume_status varchar(32)"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_disabled boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
@@ -457,6 +460,8 @@ async def retry_site(site_id: str, request: Request, user: Annotated[User, Depen
     latest = await session.scalar(select(Job).where(Job.site_id == site.id).order_by(Job.created_at.desc()).limit(1))
     if not latest or latest.status not in {"failed", "stopped"}:
         raise HTTPException(409, "Aucune tâche à reprendre")
+    if latest.kind in {"stop", "start"}:
+        raise HTTPException(409, "Cette opération nécessite l'administration")
     latest.status = "pending"
     site.status = "reserved" if latest.kind == "provision" else "building"
     site.last_error = None
@@ -567,10 +572,14 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
             site.status = "provisioning"
         elif row.kind == "verify":
             site.status = "reviewing"
+        elif row.kind == "stop":
+            site.status = "stopping"
+        elif row.kind == "start":
+            site.status = "starting"
         else:
             site.status = "updating" if site.revision else "building"
         site.updated_at = now()
-        stage = "Préparation de WordPress" if row.kind == "provision" else ("Vérification du site public" if row.kind == "verify" else "Modification en cours")
+        stage = {"provision": "Préparation de WordPress", "verify": "Vérification du site public", "stop": "Arrêt du site", "start": "Démarrage du site"}.get(row.kind, "Modification en cours")
         session.add(Event(site_id=site.id, kind="stage", text=stage))
         owner = await session.get(User, site.user_id)
         payload = json.loads(row.payload)
@@ -603,8 +612,19 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
     row.lease_until = None
     provisioned = row.kind == "provision" and data.status == "done"
     built = row.kind == "build" and data.status == "done"
-    site.status = "building" if provisioned else ("reviewing" if built else ("published" if data.status == "done" else data.status))
-    site.current_stage = data.stage or ("WordPress prêt" if provisioned else ("Vérification HTTPS" if built else ("Site en ligne" if data.status == "done" else "Intervention nécessaire")))
+    if provisioned:
+        site.status, default_stage = "building", "WordPress prêt"
+    elif built:
+        site.status, default_stage = "reviewing", "Vérification HTTPS"
+    elif data.status != "done":
+        site.status, default_stage = data.status, "Intervention nécessaire"
+    elif row.kind == "stop":
+        site.status, default_stage = "stopped", "Site arrêté"
+    elif row.kind == "start":
+        site.status, default_stage = site.resume_status or "published", "Site redémarré"
+    else:
+        site.status, default_stage = "published", "Site en ligne"
+    site.current_stage = data.stage or default_stage
     site.last_error = data.error[:1000] if data.error else None
     site.updated_at = now()
     if data.thread_id:
@@ -744,9 +764,44 @@ async def admin_retry_site(site_id: str, request: Request, actor: Annotated[User
     if not latest or latest.status != "failed":
         raise HTTPException(409, "Aucune tâche échouée à reprendre")
     latest.status = "pending"
-    site.status = "reviewing" if latest.kind == "verify" else ("provisioning" if latest.kind == "provision" else "building")
+    site.status = {"verify": "reviewing", "provision": "provisioning", "stop": "stopping", "start": "starting"}.get(latest.kind, "building")
     site.last_error = None
     session.add(AuditEvent(actor_user_id=actor.id, action="admin_retry_site", target_site_id=site.id, target_user_id=site.user_id))
     session.add(Event(site_id=site.id, kind="stage", text="Reprise par l'administration"))
     await session.commit()
     return site_json(site)
+
+
+@app.post("/api/admin/sites/{site_id}/stop")
+async def admin_stop_site(site_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await session.get(Site, site_id)
+    if not site:
+        raise HTTPException(404, "Site introuvable")
+    if site.status in {"stopped", "stopping", "starting", "reserved", "provisioning"}:
+        raise HTTPException(409, "Le site ne peut pas être arrêté dans cet état")
+    active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
+    if active:
+        raise HTTPException(409, "Une tâche est déjà en cours pour ce site")
+    site.resume_status = site.status
+    session.add(Job(site_id=site.id, kind="stop"))
+    session.add(AuditEvent(actor_user_id=actor.id, action="admin_stop_site", target_site_id=site.id, target_user_id=site.user_id))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.post("/api/admin/sites/{site_id}/start")
+async def admin_start_site(site_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await session.get(Site, site_id)
+    if not site:
+        raise HTTPException(404, "Site introuvable")
+    if site.status != "stopped":
+        raise HTTPException(409, "Ce site n'est pas arrêté")
+    active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
+    if active:
+        raise HTTPException(409, "Une tâche est déjà en cours pour ce site")
+    session.add(Job(site_id=site.id, kind="start"))
+    session.add(AuditEvent(actor_user_id=actor.id, action="admin_start_site", target_site_id=site.id, target_user_id=site.user_id))
+    await session.commit()
+    return {"queued": True}

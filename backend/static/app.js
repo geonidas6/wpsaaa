@@ -32,7 +32,7 @@ function show(page) {
 }
 
 function humanStatus(status) {
-  return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté" })[status] || status;
+  return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté", stopping: "Arrêt en cours", starting: "Démarrage en cours" })[status] || status;
 }
 
 function slugify(value) { return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 44) || "votre-site"; }
@@ -102,7 +102,7 @@ function updateStudio() {
   $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
   $("retrySite").hidden = !["failed", "stopped"].includes(site.status);
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
-  const ready = !["reserved", "provisioning"].includes(site.status);
+  const ready = !["reserved", "provisioning", "stopped", "stopping", "starting"].includes(site.status);
   $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
   if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision) || $("siteFrame").dataset.status !== site.status)) {
     refreshPreview();
@@ -225,6 +225,8 @@ async function adminSiteDetail(id) {
     const title = document.createElement("h2"); title.textContent = `${data.site.name} · ${humanStatus(data.site.status)}`;
     const owner = document.createElement("p"); owner.textContent = `${data.owner_email} · ${data.site.url} · révision ${data.site.revision}`;
     panel.append(title, owner);
+    if (data.site.status === "stopped") { const start = document.createElement("button"); start.type = "button"; start.textContent = "Démarrer le site"; start.onclick = async () => { try { await api(`/api/admin/sites/${id}/start`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(start); }
+    else if (!["reserved", "provisioning", "stopping", "starting", "building", "updating", "reviewing"].includes(data.site.status)) { const stop = document.createElement("button"); stop.type = "button"; stop.textContent = "Arrêter le site"; stop.onclick = async () => { try { await api(`/api/admin/sites/${id}/stop`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(stop); }
     const jobsTitle = document.createElement("h3"); jobsTitle.textContent = "Tâches"; panel.append(jobsTitle);
     for (const job of data.jobs) { const line = document.createElement("p"); line.textContent = `${job.kind} · ${job.status} · ${job.attempts} tentative(s)`; panel.append(line); }
     if (data.jobs[0]?.status === "failed") { const retry = document.createElement("button"); retry.type = "button"; retry.textContent = "Relancer la tâche"; retry.onclick = async () => { try { await api(`/api/admin/sites/${id}/retry`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(retry); }

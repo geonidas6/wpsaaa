@@ -30,7 +30,7 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 - Aperçu privé du site floral : page et ressources `wp-content` publiques refusées (403) ; propriétaire admis avec ticket temporaire à usage unique et cookie d'aperçu. L'accès WordPress propriétaire reste fonctionnel.
 - Job expiré repris une seule fois après perte de lease ; vérification HTTPS séparée du passage Codex. Les sources générées par site sont commitées dans leur dépôt Git privé, et l'empreinte du dernier commit est conservée dans PostgreSQL Wpsass.
 - Deux archives de tenants et une archive PostgreSQL centrale chiffrées créées ; intégrité relue et altération volontaire rejetée. Timer quotidien avec sept versions par composant.
-- Administration initiale publiée : vue clients/sites/tâches/audit, compte administrateur créé hors dépôt, impersonation réversible, suspension/réactivation vérifiées, accès admin refusé à un compte client. Les actions d'impersonation et les mutations de site sous impersonation sont journalisées.
+- Administration initiale publiée : vue clients/sites/tâches/audit, compte administrateur créé hors dépôt, impersonation réversible, suspension/réactivation vérifiées, accès admin refusé à un compte client. Les actions d'impersonation et les mutations de site sous impersonation sont journalisées. L'arrêt et le redémarrage d'un site ont été testés sans perte de volumes ; une course au démarrage de MariaDB a été corrigée puis la tâche échouée reprise.
 
 ## Fonctions à terminer avant ouverture générale
 
@@ -41,7 +41,7 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 5. Parcours WooCommerce de bout en bout, intégrations de paiement, e-mails, taxes et livraison selon données réelles.
 6. Téléversement des médias du client, transcription vocale indépendante du navigateur, contrôle qualité automatique complet, console opérateur, limites de stockage et supervision.
 7. Versions d'images épinglées, migrations SQL versionnées, tests de charge et de sécurité avant montée en capacité.
-8. Administration complète : plans et abonnements, actions de cycle de vie des sites, sauvegarde/restauration, supervision et gestion des incidents. La vue actuelle ne couvre qu'une première partie de ces opérations.
+8. Administration complète : plans et abonnements, suppression/export, sauvegarde/restauration, supervision et gestion des incidents. La vue actuelle couvre les clients, les sites, l'audit, l'impersonation et l'arrêt/redémarrage ; elle ne couvre pas encore toutes ces opérations.
 
 Le contrôle de publication actuel vérifie l'accueil Elementor, puis le HTTPS et le HTML servi. Il ne prouve pas automatiquement toutes les fonctions métier du site. Codex doit retourner `waiting_for_input` quand une donnée essentielle manque.
 
