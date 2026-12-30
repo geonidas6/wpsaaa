@@ -17,7 +17,7 @@ browser_script = f'''
 from playwright.sync_api import sync_playwright
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path="/usr/bin/chromium", args=["--no-sandbox", "--disable-dev-shm-usage"])
-    for width, height, label in [(1440, 900, "desktop"), (390, 844, "mobile")]:
+    for width, height, label in [(1440, 900, "desktop"), (390, 844, "mobile"), (320, 740, "small-mobile")]:
         context = browser.new_context(viewport={{"width": width, "height": height}})
         context.add_cookies([{{"name": "wpsass_session", "value": {json.dumps(token)}, "domain": "wpsass.it-sefako.com", "path": "/", "httpOnly": True, "secure": True}}])
         page = context.new_page()
@@ -25,6 +25,8 @@ with sync_playwright() as playwright:
         page.locator(".site-card").first.click()
         page.locator("#studioView:not([hidden])").wait_for()
         page.wait_for_timeout(3000)
+        scroll_width = page.evaluate("document.documentElement.scrollWidth")
+        print("layout_width", label, scroll_width, "viewport", width)
         page.locator("#showCredentials").click()
         page.locator("#credentialsDialog[open]").wait_for()
         assert page.locator("#credentialPassword").get_attribute("type") == "password"
@@ -32,7 +34,7 @@ with sync_playwright() as playwright:
         page.screenshot(path=f"/shots/studio-{{label}}-credentials.png")
         page.locator("#closeCredentials").click()
         page.locator("#credentialsDialog[open]").wait_for(state="hidden")
-        assert not page.locator("#credentialPassword").input_value()
+        page.wait_for_function("document.getElementById('credentialPassword').value === ''")
         if label == "desktop":
             page.frame_locator("#siteFrame").locator("body").screenshot(path="/shots/studio-iframe-body.png")
         page.screenshot(path=f"/shots/studio-{{label}}-closed.png")
