@@ -27,6 +27,13 @@ TOKEN_FILE = Path("/etc/wpsass/platform.env")
 CODEX_AUTH = Path("/root/.codex/auth.json")
 CODEX_BIN = Path("/root/.codex/packages/standalone/current/bin/codex")
 SITE_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f-]{27,36}$")
+FREE_ELEMENTOR_WIDGETS = {
+    "nested-tabs", "nested-accordion", "heading", "image", "text-editor", "video", "button",
+    "divider", "spacer", "image-box", "google_maps", "icon", "icon-box", "star-rating",
+    "image-carousel", "image-gallery", "icon-list", "counter", "progress", "testimonial",
+    "tabs", "accordion", "toggle", "social-icons", "alert", "audio", "shortcode",
+    "menu-anchor", "sidebar", "read-more", "rating", "text-path", "search",
+}
 
 
 def env_values() -> dict[str, str]:
@@ -51,16 +58,16 @@ def tenant_dir(site_id: str) -> Path:
     return ROOT / "sites" / site_id
 
 
-def run(command: list[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 180) -> str:
+def run(command: list[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 180, output_limit: int = 12_000) -> str:
     result = subprocess.run(command, cwd=cwd, input=input_text, text=True, capture_output=True, timeout=timeout, check=False)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout)[-1500:])
-    return result.stdout[-12000:]
+    return result.stdout[-output_limit:]
 
 
-def compose(site_id: str, args: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
+def compose(site_id: str, args: list[str], *, input_text: str | None = None, timeout: int = 180, output_limit: int = 12_000) -> str:
     directory = tenant_dir(site_id)
-    return run(["docker", "compose", "--env-file", str(directory / "tenant.env"), "-p", "wpsass-site-" + site_id[:12], "-f", str(directory / "compose.yaml"), *args], cwd=directory, input_text=input_text, timeout=timeout)
+    return run(["docker", "compose", "--env-file", str(directory / "tenant.env"), "-p", "wpsass-site-" + site_id[:12], "-f", str(directory / "compose.yaml"), *args], cwd=directory, input_text=input_text, timeout=timeout, output_limit=output_limit)
 
 
 def write_gateway(site_id: str, *, private: bool) -> None:
@@ -204,10 +211,10 @@ networks:
     (directory / "owner-email").write_text(owner_email)
 
 
-def wp(site_id: str, arguments: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
+def wp(site_id: str, arguments: list[str], *, input_text: str | None = None, timeout: int = 180, output_limit: int = 12_000) -> str:
     if len(arguments) > 40 or any(len(arg) > 100_000 or "\x00" in arg for arg in arguments):
         raise ValueError("WP-CLI arguments too large")
-    return compose(site_id, ["run", "--rm", "-T", "--no-deps", "cli", "php", "-d", "memory_limit=512M", "/usr/local/bin/wp", *arguments], input_text=input_text, timeout=timeout)
+    return compose(site_id, ["run", "--rm", "-T", "--no-deps", "cli", "php", "-d", "memory_limit=512M", "/usr/local/bin/wp", *arguments], input_text=input_text, timeout=timeout, output_limit=output_limit)
 
 
 def wants_commerce(message: str) -> bool:
@@ -256,6 +263,97 @@ def publish_progress(site_id: str, message: str) -> None:
         print(f"Progress event failed for site {site_id}: {error}", flush=True)
 
 
+def validate_elementor_content(content: list) -> set[str]:
+    """Require individually editable Elementor widgets, not an HTML page in disguise."""
+    if not content:
+        raise ValueError("La page Elementor doit contenir des éléments")
+    widgets = 0
+    shortcodes: set[str] = set()
+
+    def scan_settings(value, depth: int = 0) -> None:
+        if depth > 30:
+            raise ValueError("Réglages Elementor trop imbriqués")
+        if isinstance(value, dict):
+            for key, part in value.items():
+                if key in {"custom_css", "custom_js"}:
+                    raise ValueError("Code personnalisé interdit dans une page Elementor")
+                scan_settings(part, depth + 1)
+        elif isinstance(value, list):
+            for part in value:
+                scan_settings(part, depth + 1)
+        elif isinstance(value, str) and re.search(r"<\s*(?:script|style|form|iframe|input|button)\b|\bon\w+\s*=|javascript:", value, re.I):
+            raise ValueError("Code ou formulaire HTML interdit dans une page Elementor")
+
+    def visit(nodes: list, depth: int = 0) -> None:
+        nonlocal widgets
+        if depth > 30 or not isinstance(nodes, list):
+            raise ValueError("Structure Elementor invalide")
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("elType") not in {"container", "section", "column", "widget"}:
+                raise ValueError("Élément Elementor invalide")
+            settings = node.get("settings", {})
+            if not isinstance(settings, dict):
+                raise ValueError("Réglages Elementor invalides")
+            scan_settings(settings)
+            if node["elType"] == "widget":
+                widgets += 1
+                widget_type = node.get("widgetType")
+                if widget_type not in FREE_ELEMENTOR_WIDGETS:
+                    raise ValueError(f"Widget Elementor gratuit non autorisé : {widget_type}")
+                if widget_type == "shortcode":
+                    match = re.match(r"\s*\[([a-zA-Z0-9_-]+)\b", str(settings.get("shortcode", "")))
+                    if not match:
+                        raise ValueError("Shortcode WordPress manquant")
+                    shortcodes.add(match.group(1))
+            visit(node.get("elements", []), depth + 1)
+
+    visit(content)
+    if not widgets:
+        raise ValueError("La page doit utiliser des widgets Elementor modifiables")
+    return shortcodes
+
+
+def verify_shortcodes(site_id: str, shortcodes: set[str]) -> None:
+    for tag in shortcodes:
+        if wp(site_id, ["eval", f"echo shortcode_exists('{tag}') ? 'yes' : 'no';"], timeout=60).strip() != "yes":
+            raise ValueError(f"Le shortcode [{tag}] n'est fourni par aucune extension WordPress active")
+
+
+def page_snapshot(site_id: str) -> dict[str, str]:
+    code = ("$result=[];foreach(get_posts(['post_type'=>'page','post_status'=>'any','posts_per_page'=>-1]) as $p){"
+            "$result[(string)$p->ID]=hash('sha256',$p->post_content.'|'.get_post_meta($p->ID,'_elementor_data',true));}"
+            "echo wp_json_encode($result);")
+    return json.loads(wp(site_id, ["eval", code], timeout=120, output_limit=200_000))
+
+
+def verify_changed_pages(site_id: str, before: dict[str, str], after: dict[str, str]) -> None:
+    system_pages = set()
+    try:
+        wp(site_id, ["plugin", "is-active", "woocommerce"], timeout=60)
+    except RuntimeError:
+        pass
+    else:
+        for name in ("shop", "cart", "checkout", "myaccount"):
+            try:
+                value = wp(site_id, ["option", "get", f"woocommerce_{name}_page_id"], timeout=60).strip()
+            except RuntimeError:
+                continue
+            if value.isdigit():
+                system_pages.add(value)
+    for page_id, checksum in after.items():
+        if before.get(page_id) == checksum or page_id in system_pages:
+            continue
+        if not page_id.isdigit():
+            raise RuntimeError("Identifiant de page WordPress invalide")
+        encoded = wp(site_id, ["eval", f"echo base64_encode(get_post_meta({int(page_id)},'_elementor_data',true));"], timeout=60, output_limit=120_000).strip()
+        if not encoded:
+            raise RuntimeError(f"Page {page_id} non construite avec Elementor")
+        try:
+            verify_shortcodes(site_id, validate_elementor_content(json.loads(base64.b64decode(encoded))))
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(f"Page {page_id} non éditable avec des widgets Elementor natifs : {error}") from error
+
+
 def install_site_plugin(site_id: str) -> None:
     container_id = compose(site_id, ["ps", "-q", "wordpress"]).strip()
     if not container_id:
@@ -279,6 +377,7 @@ def elementor_page(site_id: str, slug: str, title: str, filename: str) -> str:
     content = document.get("content") if isinstance(document, dict) else document
     if not isinstance(content, list):
         raise ValueError("Elementor document must contain a content array")
+    verify_shortcodes(site_id, validate_elementor_content(content))
     payload = base64.b64encode(json.dumps(content, ensure_ascii=False).encode()).decode()
     code = (
         "$data=json_decode(base64_decode('" + payload + "'),true);"
@@ -474,10 +573,13 @@ def build(job: dict) -> tuple[str, str | None, str, str]:
     if commerce:
         ensure_woocommerce(site_id)
         api(f"/internal/sites/{site_id}/event", {"kind": "site_changed", "text": "WooCommerce est installé ; les pages de boutique sont créées"})
+    before_pages = page_snapshot(site_id)
     prompt = f'''Tu es l'assistant constructeur du seul site WordPress {site['url']}.
 Nom : {site['name']}. Langue : {site['language']}.
 {message}
 Utilise Elementor GRATUIT. Accès WordPress : python3 /work/site_tool.py wp <arguments WP-CLI>.
+Toutes les pages de contenu nouvelles ou modifiées doivent être construites avec des conteneurs et widgets Elementor natifs (titre, texte, image, bouton, icône, etc.), chaque élément restant modifiable séparément dans l'éditeur Elementor. N'utilise jamais un widget HTML contenant toute la page, ni du JavaScript/CSS embarqué pour imiter une fonction. Un shortcode Elementor est acceptable uniquement pour intégrer une fonctionnalité réelle fournie par un plugin WordPress installé et vérifié.
+Pour chaque demande métier, choisis et installe les extensions WordPress nécessaires, configure-les avec les données réelles disponibles et vérifie le parcours utilisateur. Ne simule jamais un formulaire, panier, paiement, réservation, catalogue, témoignage ou message de succès. Si une donnée manque, réalise le reste, pose une question ciblée et indique honnêtement ce qui n'est pas opérationnel.
 Si le client demande une boutique, utilise WooCommerce réellement installé : catalogue de produits WooCommerce, pages Panier et Commande WooCommerce, et réglages WooCommerce. Ne livre jamais un panier JavaScript simulé comme une boutique opérationnelle. Demande prix, devise, zones et frais de livraison, paiements et données légales manquants sans inventer des valeurs. Continue les parties réalisables et indique précisément ce qui reste à configurer.
 Pour créer une page Elementor, écris un JSON dans /work contenant une clé content (tableau des éléments Elementor), puis : python3 /work/site_tool.py elementor <slug> <titre> <nom-fichier.json>.
 Pendant la création, le site public est privé. Pour vérifier le rendu navigateur, récupère une URL d'aperçu valable 60 secondes avec : python3 /work/site_tool.py preview. N'utilise pas directement l'URL publique avant la livraison.
@@ -563,6 +665,7 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
     if process.returncode:
         subprocess.run(["docker", "rm", "-f", "wpsass-agent-" + job["id"][:12]], capture_output=True, timeout=30, check=False)
         raise RuntimeError((stderr or stdout)[-1500:])
+    verify_changed_pages(site_id, before_pages, page_snapshot(site_id))
     try:
         home_id = wp(site_id, ["option", "get", "page_on_front"], timeout=60).strip()
         if not home_id.isdigit() or int(home_id) <= 0:
