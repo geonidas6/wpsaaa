@@ -1181,12 +1181,15 @@ async def delete_site(site_id: str, data: dict, request: Request, identity: Anno
         raise HTTPException(422, "Saisissez exactement le nom du site pour confirmer sa suppression")
     await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
     await session.refresh(site)
-    if site.status not in {"published", "waiting_for_input", "failed", "stopped"}:
+    if site.status not in {"reserved", "published", "waiting_for_input", "failed", "stopped"}:
         raise HTTPException(409, "Attendez la fin du travail en cours sur ce site")
     active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
     if active:
         raise HTTPException(409, "Une opération est déjà en cours sur ce site")
+    site.status = "deleting_site"
+    site.current_stage = "Suppression du site demandée"
     session.add(Job(site_id=site.id, kind="delete_site"))
+    session.add(Event(site_id=site.id, kind="stage", text=site.current_stage))
     session.add(AuditEvent(actor_user_id=actor.id, action="site_deletion_requested", target_user_id=user.id, target_site_id=site.id))
     await session.commit()
     return {"queued": True}

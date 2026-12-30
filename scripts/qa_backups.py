@@ -13,6 +13,9 @@ client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 request = urllib.request.Request(base + "/api/auth/login", data=json.dumps({"email": account["email"], "password": account["password"]}).encode(), headers={"Content-Type": "application/json", "Origin": base})
 client.open(request, timeout=15).close()
 token = next(cookie.value for cookie in jar if cookie.name == "wpsass_session")
+site_ids = [site["id"] for site in json.load(client.open(base + "/api/sites", timeout=15))]
+backup_site_id = next((site_id for site_id in site_ids if json.load(client.open(base + f"/api/sites/{site_id}/backups", timeout=15))["backups"]), None)
+assert backup_site_id, "Aucun site de recette avec sauvegarde disponible"
 script = f'''
 from playwright.sync_api import sync_playwright
 with sync_playwright() as playwright:
@@ -25,7 +28,11 @@ with sync_playwright() as playwright:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto({json.dumps(base)}, wait_until="domcontentloaded")
         page.locator(".site-card").first.wait_for()
-        page.locator(".site-manage-link").first.click()
+        page.locator(".site-card .site-delete-link").first.click()
+        page.locator("#backupActionDialog[open]").wait_for()
+        assert "Supprimer ce site" in page.locator("#backupActionTitle").inner_text()
+        page.locator("#closeBackupAction").click()
+        page.locator('[data-site-id={json.dumps(backup_site_id)}] .site-manage-link').click()
         page.locator("#siteManageView:not([hidden])").wait_for()
         page.locator(".backup-row").first.wait_for()
         assert page.evaluate("document.documentElement.scrollWidth") <= width

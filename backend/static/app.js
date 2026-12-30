@@ -167,13 +167,19 @@ function renderSites() {
     empty.append(title, line, button); $("siteGrid").append(empty); return;
   }
   sites.forEach((site) => {
-    const card = document.createElement("article"); card.className = "site-card"; card.tabIndex = 0;
+    const card = document.createElement("article"); card.className = "site-card"; card.tabIndex = 0; card.dataset.siteId = site.id;
     const art = document.createElement("div"); art.className = "site-card-art"; art.textContent = site.name.slice(0, 1).toUpperCase();
     const body = document.createElement("div"); body.className = "site-card-body";
     const title = document.createElement("h3"); title.textContent = site.name;
     const url = document.createElement("p"); url.textContent = site.url.replace("https://", "");
     const pill = document.createElement("span"); pill.className = "status-pill"; pill.textContent = humanStatus(site.status);
-    body.append(title, url, pill); card.append(art, body);
+    const footer = document.createElement("div"); footer.className = "site-card-footer";
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "site-delete-link"; remove.textContent = "Supprimer";
+    remove.setAttribute("aria-label", `Supprimer ${site.name}`);
+    remove.disabled = !["reserved", "published", "waiting_for_input", "failed", "stopped"].includes(site.status);
+    remove.title = remove.disabled ? "Attendez la fin du travail en cours" : `Supprimer ${site.name}`;
+    remove.onclick = (event) => { event.stopPropagation(); openBackupAction("delete_site", null, site); };
+    footer.append(pill, remove); body.append(title, url, footer); card.append(art, body);
     const manage = document.createElement("button"); manage.type = "button"; manage.className = "site-manage-link"; manage.textContent = "⚙"; manage.title = "Gérer les sauvegardes et l’historique"; manage.setAttribute("aria-label", `Gérer ${site.name}`);
     manage.onclick = (event) => { event.stopPropagation(); manageSite(site.id); }; card.append(manage);
     card.onclick = () => openStudio(site.id); card.onkeydown = (event) => { if (event.target === card && event.key === "Enter") openStudio(site.id); };
@@ -235,8 +241,8 @@ async function refreshManage() {
     }
   } catch (e) { if (e.message === "Site introuvable") dashboard(); else error("manageError", e.message); }
 }
-function openBackupAction(mode, backup) {
-  backupAction = { mode, backup };
+function openBackupAction(mode, backup, site = managedSite) {
+  backupAction = { mode, backup, site };
   $("backupActionTitle").textContent = mode === "restore" ? "Restaurer cette sauvegarde ?" : mode === "delete_site" ? "Supprimer ce site définitivement ?" : "Supprimer cette sauvegarde ?";
   $("backupActionText").textContent = mode === "restore" ? "La restauration remplace les données actuelles du site. Une sauvegarde de sécurité sera créée avant. Les boutiques WooCommerce actives nécessitent une restauration spécifique." : mode === "delete_site" ? "Le WordPress, ses volumes et toutes ses sauvegardes seront supprimés définitivement." : "Cette archive chiffrée sera supprimée définitivement.";
   $("backupConfirmLabel").firstChild.textContent = mode === "restore" || mode === "delete_site" ? "Saisissez le nom du site" : "Saisissez SUPPRIMER";
@@ -244,22 +250,36 @@ function openBackupAction(mode, backup) {
 }
 $("closeBackupAction").onclick = () => $("backupActionDialog").close();
 $("backupActionForm").onsubmit = async (event) => {
-  event.preventDefault(); if (!managedSite || !backupAction) return;
-  const { mode, backup } = backupAction;
-  const expected = mode === "restore" || mode === "delete_site" ? managedSite.name : "SUPPRIMER";
+  event.preventDefault(); if (!backupAction?.site) return;
+  const { mode, backup, site } = backupAction;
+  const fromDashboard = !$("dashboardView").hidden;
+  const expected = mode === "restore" || mode === "delete_site" ? site.name : "SUPPRIMER";
   if ($("backupConfirmInput").value !== expected) return error("backupActionError", `Saisissez exactement « ${expected} ».`);
   $("backupActionSubmit").disabled = true;
   try {
     if (mode === "delete_site") {
-      await api(`/api/sites/${managedSite.id}`, { method: "DELETE", body: JSON.stringify({ confirm_name: expected }) });
+      await api(`/api/sites/${site.id}`, { method: "DELETE", body: JSON.stringify({ confirm_name: expected }) });
     } else {
-      await api(`/api/sites/${managedSite.id}/backups/${backup.id}${mode === "restore" ? "/restore" : ""}`,
+      await api(`/api/sites/${site.id}/backups/${backup.id}${mode === "restore" ? "/restore" : ""}`,
         mode === "restore" ? { method: "POST", body: JSON.stringify({ confirm_name: expected }) } : { method: "DELETE" });
     }
-    $("backupActionDialog").close(); await refreshManage();
+    $("backupActionDialog").close();
+    if (fromDashboard && mode === "delete_site") { await dashboard(); watchSiteRemoval(site.id); }
+    else await refreshManage();
   } catch (e) { error("backupActionError", e.message); }
   finally { $("backupActionSubmit").disabled = false; }
 };
+async function watchSiteRemoval(siteId) {
+  for (let attempt = 0; attempt < 60 && !$("dashboardView").hidden; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    if ($("dashboardView").hidden) return;
+    try {
+      sites = await api("/api/sites"); renderSites();
+      const current = sites.find((item) => item.id === siteId);
+      if (!current || current.status === "failed") return;
+    } catch { return; }
+  }
+}
 $("manageBackup").onclick = () => requestBackup(managedSite, $("manageBackup"));
 $("manageDelete").onclick = () => managedSite && openBackupAction("delete_site", null);
 $("manageOpenStudio").onclick = () => managedSite && openStudio(managedSite.id);
