@@ -272,7 +272,7 @@ async function openStudio(id) {
   show("studioView"); updateStudio();
   try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
   eventStream = new EventSource(`/api/sites/${id}/events`);
-  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (data.kind === "site_changed" && !$("siteFrame").hidden) refreshPreview(); refreshSite(); } catch {} };
+  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (selectedSite?.active_job?.kind === "build" && selectedSite.active_job.status !== "pending") { $("assistantProgressText").textContent = data.text; $("previewWorkingText").textContent = data.text; } if (data.kind === "site_changed" && !$("siteFrame").hidden) refreshPreview(); refreshSite(); } catch {} };
   pollTimer = setInterval(refreshSite, 4000);
 }
 
@@ -291,7 +291,7 @@ function updateStudio() {
   const building = site.active_job?.kind === "build" || ["building", "updating"].includes(site.status);
   const checking = site.active_job?.kind === "verify" || site.status === "reviewing";
   const working = building || checking;
-  const progress = building ? site.active_job?.status === "pending" ? "Demande reçue · l’IA va commencer…" : "L’IA modifie votre site…" : "L’IA vérifie le site modifié…";
+  const progress = building ? site.active_job?.status === "pending" ? "Demande reçue · l’IA va commencer…" : (site.stage || "L’IA modifie votre site…") : "L’IA vérifie le site modifié…";
   $("assistantProgress").hidden = !working; $("previewWorking").hidden = !working;
   $("assistantProgressText").textContent = progress; $("previewWorkingText").textContent = progress;
   $("assistantToggle").classList.toggle("assistant-working", working);

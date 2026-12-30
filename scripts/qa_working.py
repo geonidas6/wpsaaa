@@ -28,6 +28,7 @@ with sync_playwright() as playwright:
                     response = route.fetch()
                     data = response.json()
                     data["active_job"] = {{"kind": "build", "status": "running"}}
+                    data["stage"] = "L’IA configure WooCommerce"
                     route.fulfill(response=response, body=json.dumps(data))
                 else:
                     route.continue_()
@@ -40,7 +41,8 @@ with sync_playwright() as playwright:
         page.locator("#assistantToggle").click()
         page.locator("#assistantProgress").wait_for(state="visible")
         assert page.evaluate("() => !document.getElementById('previewWorking').hidden && document.getElementById('previewWorking').getBoundingClientRect().width > 0")
-        assert page.locator("#assistantProgressText").inner_text() == "L’IA modifie votre site…"
+        assert page.locator("#assistantProgressText").inner_text() == "L’IA configure WooCommerce"
+        assert page.locator("#previewWorkingText").inner_text() == "L’IA configure WooCommerce"
         heading = page.frame_locator("#siteFrame").locator("#articles h2")
         heading.wait_for(timeout=15000)
         assert heading.evaluate("element => getComputedStyle(element).color") == "rgb(191, 24, 24)"

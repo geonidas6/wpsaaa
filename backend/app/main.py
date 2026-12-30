@@ -1236,6 +1236,9 @@ async def events(site_id: str, request: Request, user: Annotated[User, Depends(c
             last_event_id = max(last_event_id, int(last_event_id_header))
         except ValueError:
             raise HTTPException(422, "Identifiant d'événement invalide") from None
+    elif "last_event_id" not in request.query_params:
+        # A fresh studio starts from its current site state; only reconnections replay missed events.
+        last_event_id = await session.scalar(select(func.max(Event.id)).where(Event.site_id == site_id)) or 0
     last_event_id = max(0, last_event_id)
 
     async def stream():

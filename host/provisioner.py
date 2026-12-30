@@ -207,7 +207,53 @@ networks:
 def wp(site_id: str, arguments: list[str], *, input_text: str | None = None, timeout: int = 180) -> str:
     if len(arguments) > 40 or any(len(arg) > 100_000 or "\x00" in arg for arg in arguments):
         raise ValueError("WP-CLI arguments too large")
-    return compose(site_id, ["run", "--rm", "-T", "--no-deps", "cli", "wp", *arguments], input_text=input_text, timeout=timeout)
+    return compose(site_id, ["run", "--rm", "-T", "--no-deps", "cli", "php", "-d", "memory_limit=512M", "/usr/local/bin/wp", *arguments], input_text=input_text, timeout=timeout)
+
+
+def wants_commerce(message: str) -> bool:
+    value = message.lower()
+    if re.search(r"\b(supprime|retire|enl[eè]ve|sans|pas de)\s+(?:la |le |une |un )?(?:boutique|woocommerce|e[- ]?commerce|panier)\b", value):
+        return False
+    return bool(re.search(r"\b(boutique|woocommerce|e[- ]?commerce|panier|vente de produits|shop)\b", value))
+
+
+def ensure_woocommerce(site_id: str) -> None:
+    try:
+        wp(site_id, ["plugin", "is-active", "woocommerce"], timeout=60)
+    except RuntimeError:
+        api(f"/internal/sites/{site_id}/event", {"text": "Installation de WooCommerce"})
+        wp(site_id, ["plugin", "install", "woocommerce", "--activate"], timeout=360)
+    api(f"/internal/sites/{site_id}/event", {"text": "Préparation des pages Boutique, Panier et Commande"})
+    wp(site_id, ["eval", "if (!class_exists('WC_Install')) { WP_CLI::error('WooCommerce absent'); } WC_Install::create_pages();"], timeout=180)
+    # Show the actual WooCommerce catalog in the live preview, even while it is empty.
+    wp(site_id, ["option", "update", "woocommerce_coming_soon", "no"], timeout=60)
+    wp(site_id, ["option", "update", "woocommerce_store_pages_only", "no"], timeout=60)
+    wp(site_id, ["plugin", "is-active", "woocommerce"], timeout=60)
+
+
+def progress_for_command(command: str) -> str:
+    """Describe a Codex action without exposing shell text, site data or secrets."""
+    value = command.lower()
+    if "site_tool.py" not in value:
+        return "L’IA prépare les modifications du site"
+    if " plugin " in value:
+        return "L’IA installe ou vérifie les extensions WordPress"
+    if " elementor " in value or "elementor_page" in value:
+        return "L’IA met en page le site avec Elementor"
+    if " preview" in value:
+        return "L’IA vérifie le rendu du site"
+    if " woocommerce" in value or " wc_" in value:
+        return "L’IA configure WooCommerce"
+    if " wp " in value:
+        return "L’IA met à jour WordPress"
+    return "L’IA prépare les modifications du site"
+
+
+def publish_progress(site_id: str, message: str) -> None:
+    try:
+        api(f"/internal/sites/{site_id}/event", {"kind": "stage", "text": message})
+    except Exception as error:
+        print(f"Progress event failed for site {site_id}: {error}", flush=True)
 
 
 def install_site_plugin(site_id: str) -> None:
@@ -342,6 +388,12 @@ class ToolHandler(socketserver.StreamRequestHandler):
             expected = env_values_site(site_id)["SITE_TOKEN"]
             if not hmac.compare_digest(str(request.get("token", "")), expected):
                 raise ValueError("Access denied")
+            if request.get("action") == "elementor":
+                publish_progress(site_id, "L’IA enregistre une page Elementor")
+            elif request.get("action") == "wp":
+                args = request.get("args", [])
+                if args and (args[0] in {"eval", "eval-file"} or (len(args) > 1 and args[0] in {"plugin", "post", "option", "theme", "menu", "media"} and args[1] in {"create", "update", "delete", "install", "activate", "import"})):
+                    publish_progress(site_id, progress_for_command("site_tool.py wp " + " ".join(str(arg)[:80] for arg in args[:4])))
             if request.get("action") == "wp":
                 output = wp(site_id, request.get("args", []))
             elif request.get("action") == "elementor":
@@ -352,7 +404,8 @@ class ToolHandler(socketserver.StreamRequestHandler):
                 raise ValueError("Unsupported action")
             if request.get("action") == "elementor" or (request.get("action") == "wp" and request.get("args", [""])[0] in {"post", "option", "plugin", "theme", "menu", "media", "eval", "eval-file"} and any(word in request.get("args", []) for word in {"create", "update", "delete", "install", "activate", "import", "eval"})):
                 try:
-                    api(f"/internal/sites/{site_id}/event", {"kind": "site_changed", "text": "Le site a été modifié"})
+                    changed = "Page Elementor enregistrée ; aperçu actualisé" if request.get("action") == "elementor" else "Modifications WordPress enregistrées ; aperçu actualisé"
+                    api(f"/internal/sites/{site_id}/event", {"kind": "site_changed", "text": changed})
                 except Exception:
                     pass
             reply = {"exit_code": 0, "output": output}
@@ -417,10 +470,15 @@ def build(job: dict) -> tuple[str, str | None, str, str]:
             message += "\nPour chaque sélection, retrouve d'abord la page et l'élément Elementor indiqué, vérifie le contexte actuel, applique l'instruction associée et contrôle le rendu desktop/mobile."
     else:
         message = f"Crée un site professionnel pour : {site['description']}"
+    commerce = wants_commerce(job.get("payload", {}).get("message") or site["description"])
+    if commerce:
+        ensure_woocommerce(site_id)
+        api(f"/internal/sites/{site_id}/event", {"kind": "site_changed", "text": "WooCommerce est installé ; les pages de boutique sont créées"})
     prompt = f'''Tu es l'assistant constructeur du seul site WordPress {site['url']}.
 Nom : {site['name']}. Langue : {site['language']}.
 {message}
 Utilise Elementor GRATUIT. Accès WordPress : python3 /work/site_tool.py wp <arguments WP-CLI>.
+Si le client demande une boutique, utilise WooCommerce réellement installé : catalogue de produits WooCommerce, pages Panier et Commande WooCommerce, et réglages WooCommerce. Ne livre jamais un panier JavaScript simulé comme une boutique opérationnelle. Demande prix, devise, zones et frais de livraison, paiements et données légales manquants sans inventer des valeurs. Continue les parties réalisables et indique précisément ce qui reste à configurer.
 Pour créer une page Elementor, écris un JSON dans /work contenant une clé content (tableau des éléments Elementor), puis : python3 /work/site_tool.py elementor <slug> <titre> <nom-fichier.json>.
 Pendant la création, le site public est privé. Pour vérifier le rendu navigateur, récupère une URL d'aperçu valable 60 secondes avec : python3 /work/site_tool.py preview. N'utilise pas directement l'URL publique avant la livraison.
 Pour l'accueil, utilise le slug accueil. Tu peux créer pages, réglages, médias, thèmes et plugins via ces outils ; n'utilise pas Docker.
@@ -437,26 +495,74 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
         command.append("-")
     api(f"/internal/sites/{site_id}/event", {"text": "Création du site avec Codex"})
     agent_environment = {**os.environ, "WPSASS_SITE_TOKEN": env["SITE_TOKEN"]}
-    result = subprocess.run(command, input=prompt, text=True, capture_output=True, timeout=1800, check=False, env=agent_environment)
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, bufsize=1, env=agent_environment)
+    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+    stderr_parts: list[str] = []
+
+    def read_stderr() -> None:
+        for line in process.stderr:
+            stderr_parts.append(line)
+            if len(stderr_parts) > 2000:
+                del stderr_parts[:1000]
+
+    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+    stderr_thread.start()
+    timed_out = threading.Event()
+
+    def stop_on_timeout() -> None:
+        if process.poll() is None:
+            timed_out.set()
+            process.kill()
+
+    timer = threading.Timer(1800, stop_on_timeout)
+    timer.start()
+    thread_id = job.get("thread_id")
+    reply = ""
+    stdout_parts: list[str] = []
+    last_progress = ""
+    try:
+        process.stdin.write(prompt)
+        process.stdin.close()
+        for line in process.stdout:
+            stdout_parts.append(line)
+            if len(stdout_parts) > 2000:
+                del stdout_parts[:1000]
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if item.get("type") == "thread.started":
+                thread_id = item.get("thread_id")
+            detail = item.get("item", {})
+            if item.get("type") == "item.completed" and detail.get("type") == "agent_message":
+                reply = detail.get("text", "")
+            if item.get("type") == "item.started" and detail.get("type") == "command_execution":
+                progress = progress_for_command(detail.get("command", ""))
+                if progress != last_progress:
+                    publish_progress(site_id, progress)
+                    last_progress = progress
+        process.wait()
+    finally:
+        timer.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        stderr_thread.join(timeout=5)
+    stdout = "".join(stdout_parts)[-200_000:]
+    stderr = "".join(stderr_parts)[-200_000:]
     log_dir = ROOT / "agent-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / (job["id"] + ".jsonl")
-    captured = redact_site((result.stdout + "\n" + result.stderr)[-200_000:], site_id)
+    captured = redact_site((stdout + "\n" + stderr)[-200_000:], site_id)
     log.write_text(captured)
     log.chmod(0o600)
-    thread_id = job.get("thread_id")
-    reply = ""
-    for line in result.stdout.splitlines():
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if item.get("type") == "thread.started":
-            thread_id = item.get("thread_id")
-        if item.get("type") == "item.completed" and item.get("item", {}).get("type") == "agent_message":
-            reply = item["item"].get("text", "")
-    if result.returncode:
-        raise RuntimeError((result.stderr or result.stdout)[-1500:])
+    if timed_out.is_set():
+        subprocess.run(["docker", "rm", "-f", "wpsass-agent-" + job["id"][:12]], capture_output=True, timeout=30, check=False)
+        raise RuntimeError("Codex timed out after 30 minutes")
+    if process.returncode:
+        subprocess.run(["docker", "rm", "-f", "wpsass-agent-" + job["id"][:12]], capture_output=True, timeout=30, check=False)
+        raise RuntimeError((stderr or stdout)[-1500:])
     try:
         home_id = wp(site_id, ["option", "get", "page_on_front"], timeout=60).strip()
         if not home_id.isdigit() or int(home_id) <= 0:
@@ -464,6 +570,12 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
         elementor_data = wp(site_id, ["post", "meta", "get", home_id, "_elementor_data"], timeout=60)
         if len(elementor_data.strip()) < 50:
             raise RuntimeError("Codex did not create an Elementor home page")
+        if commerce:
+            wp(site_id, ["plugin", "is-active", "woocommerce"], timeout=60)
+            for name in ("woocommerce_shop_page_id", "woocommerce_cart_page_id", "woocommerce_checkout_page_id"):
+                value = wp(site_id, ["option", "get", name], timeout=60).strip()
+                if not value.isdigit() or int(value) <= 0:
+                    raise RuntimeError(f"WooCommerce page missing: {name}")
     except Exception as error:
         raise RuntimeError(f"Site verification failed: {error}") from error
     try:
@@ -478,6 +590,12 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
             raise ValueError("Missing verification report")
         if status == "waiting_for_input" and not questions:
             raise ValueError("Missing question")
+        if commerce and status == "done":
+            product_count = wp(site_id, ["post", "list", "--post_type=product", "--format=count"], timeout=60).strip()
+            if not product_count.isdigit() or int(product_count) == 0:
+                status = "waiting_for_input"
+                questions.append("Quels produits réels faut-il vendre, avec leurs prix et leurs disponibilités ?")
+                summary += " Le catalogue WooCommerce ne contient encore aucun produit ; la boutique ne peut pas être annoncée comme terminée."
         readable = summary + ("\n\n" + "\n".join(questions) if questions else "")
     except (ValueError, KeyError, TypeError) as error:
         raise RuntimeError("Codex did not return a valid completion report") from error
