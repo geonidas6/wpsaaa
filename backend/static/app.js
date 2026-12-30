@@ -1,11 +1,12 @@
 const $ = (id) => document.getElementById(id);
-const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "adminView"];
+const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "billingView", "adminView"];
 let account = null;
 let selectedSite = null;
 let sites = [];
 let eventStream = null;
 let pollTimer = null;
 let authMode = "signup";
+let resetToken = null;
 let pendingCreateKey = null;
 let adminTab = "users";
 
@@ -41,21 +42,110 @@ function error(id, text) { $(id).textContent = text; $(id).hidden = !text; }
 
 function auth(mode) {
   authMode = mode;
-  $("authTitle").textContent = mode === "signup" ? "Créer un compte" : "Heureux de vous revoir.";
-  $("authLead").textContent = mode === "signup" ? "Votre espace pour créer et faire évoluer vos sites." : "Retrouvez votre studio et vos sites.";
-  $("authSubmit").textContent = mode === "signup" ? "Créer mon compte" : "Se connecter";
-  $("authPassword").autocomplete = mode === "signup" ? "new-password" : "current-password";
-  $("authPassword").minLength = mode === "signup" ? 12 : 1;
-  $("authSwitch").replaceChildren(document.createTextNode(mode === "signup" ? "Déjà un compte ? " : "Nouveau sur Wpsass ? "));
-  const button = document.createElement("button"); button.type = "button"; button.textContent = mode === "signup" ? "Se connecter" : "Créer un compte";
-  button.onclick = () => auth(mode === "signup" ? "login" : "signup"); $("authSwitch").append(button);
+  $("authTitle").textContent = ({ signup: "Créer un compte", login: "Heureux de vous revoir.", recover: "Retrouver votre compte", reset: "Nouveau mot de passe" })[mode];
+  $("authLead").textContent = ({ signup: "Votre espace pour créer et faire évoluer vos sites.", login: "Retrouvez votre studio et vos sites.", recover: "Nous vous enverrons un lien si un compte utilise cette adresse.", reset: "Choisissez un mot de passe de 12 caractères minimum." })[mode];
+  $("authSubmit").textContent = ({ signup: "Créer mon compte", login: "Se connecter", recover: "Recevoir un lien", reset: "Enregistrer le mot de passe" })[mode];
+  $("authEmailLabel").hidden = mode === "reset"; $("authEmail").required = mode !== "reset";
+  $("authPasswordLabel").hidden = mode === "recover"; $("authPassword").required = mode !== "recover";
+  $("authPassword").autocomplete = mode === "login" ? "current-password" : "new-password";
+  $("authPassword").minLength = mode === "login" ? 1 : 12;
+  $("authHelp").hidden = mode !== "login";
+  $("authSwitch").replaceChildren(document.createTextNode(mode === "signup" ? "Déjà un compte ? " : mode === "login" ? "Nouveau sur Wpsass ? " : ""));
+  const button = document.createElement("button"); button.type = "button"; button.textContent = mode === "signup" ? "Se connecter" : mode === "login" ? "Créer un compte" : "Retour à la connexion";
+  button.onclick = () => auth(mode === "signup" ? "login" : mode === "login" ? "signup" : "login"); $("authSwitch").append(button);
   error("authError", ""); show("authView");
 }
 
 async function dashboard() {
   if (!account) return auth("signup");
   show("dashboardView");
-  try { sites = await api("/api/sites"); renderSites(); } catch (e) { $("siteGrid").textContent = e.message; }
+  try {
+    account = await api("/api/me");
+    const access = account.billing;
+    const banner = $("trialBanner");
+    banner.hidden = false;
+    banner.replaceChildren();
+    const text = document.createElement("span");
+    text.textContent = access.subscribed ? `Abonnement actif jusqu’au ${new Date(access.subscription_ends_at).toLocaleDateString("fr-FR")}.` : access.trial_active ? `Essai gratuit · jusqu’au ${new Date(access.trial_ends_at).toLocaleDateString("fr-FR")}.` : "Votre essai est terminé. Choisissez une offre pour créer ou modifier vos sites avec l’IA.";
+    const link = document.createElement("button"); link.type = "button"; link.textContent = "Voir les offres ↗"; link.onclick = () => billing();
+    banner.append(text, link);
+    const verify = $("verificationBanner"); verify.hidden = !(account.verification_required && !account.email_verified); verify.replaceChildren();
+    if (!verify.hidden) {
+      const notice = document.createElement("span"); notice.textContent = "Vérifiez votre adresse e-mail avant de créer un site. Consultez votre boîte de réception.";
+      const resend = document.createElement("button"); resend.type = "button"; resend.textContent = "Renvoyer le lien";
+      resend.onclick = async () => { try { const result = await api("/api/auth/verification/request", { method: "POST" }); notice.textContent = result.sent ? "Un nouveau lien de vérification a été envoyé." : "Un lien a déjà été envoyé récemment. Vérifiez votre boîte de réception."; } catch (e) { notice.textContent = e.message; } };
+      verify.append(notice, resend);
+    }
+    sites = await api("/api/sites"); renderSites();
+  } catch (e) { $("siteGrid").textContent = e.message; }
+}
+
+function dateLabel(value) { return value ? new Date(value).toLocaleDateString("fr-FR") : "—"; }
+function money(amount, currency) { return `${new Intl.NumberFormat("fr-FR").format(amount)} ${currency}`; }
+function paymentStatus(value) { return ({ creating: "en préparation", pending: "en attente", paid: "payé", test_paid: "test validé", refunded: "remboursé", declined: "refusé", canceled: "annulé", expired: "expiré", failed: "en échec" })[value] || value; }
+let fedapayScript = null;
+function loadFedapay() {
+  if (window.FedaPay) return Promise.resolve();
+  fedapayScript ||= new Promise((resolve, reject) => {
+    const script = document.createElement("script"); script.src = "https://cdn.fedapay.com/checkout.js?v=1.1.7";
+    script.onload = resolve; script.onerror = () => reject(new Error("Le formulaire FedaPay ne peut pas être chargé")); document.head.append(script);
+  }).catch((failure) => { fedapayScript = null; throw failure; });
+  return fedapayScript;
+}
+async function billing(verifyLatest = false) {
+  if (!account) return auth("login");
+  show("billingView"); error("billingError", "");
+  try {
+    let data = await api("/api/billing");
+    if (verifyLatest) {
+      const recent = data.payments.find((payment) => ["pending", "declined", "canceled"].includes(payment.status));
+      if (recent) {
+        try { await api(`/api/billing/payments/${recent.id}/verify`, { method: "POST" }); data = await api("/api/billing"); account = await api("/api/me"); }
+        catch (e) { error("billingError", e.message); }
+      }
+    }
+    const access = data.entitlement;
+    $("billingStatus").textContent = access.subscribed ? `Abonnement actif jusqu’au ${dateLabel(access.subscription_ends_at)} · ${access.site_limit} site(s).` : access.trial_active ? `Essai gratuit jusqu’au ${dateLabel(access.trial_ends_at)} · ${access.site_limit} site(s).` : "Essai terminé. Choisissez une offre pour continuer à créer.";
+    if (data.environment === "sandbox" && data.checkout_ready) $("billingStatus").textContent += " Paiements en mode test : ils n’activent pas d’abonnement réel.";
+    $("planGrid").replaceChildren();
+    if (!data.plans.length) $("planGrid").textContent = "Les offres seront affichées ici dès leur configuration.";
+    for (const plan of data.plans) {
+      const card = document.createElement("article"); card.className = "plan-card";
+      const title = document.createElement("h2"); title.textContent = plan.name;
+      const price = document.createElement("strong"); price.textContent = money(plan.amount, plan.currency);
+      const details = document.createElement("p"); details.textContent = `${plan.duration_days} jours · ${plan.site_limit} site(s) maximum`;
+      const button = document.createElement("button"); button.type = "button"; button.className = "button small"; button.textContent = "Choisir cette offre"; button.disabled = !data.checkout_ready;
+      button.onclick = async () => {
+        button.disabled = true; error("billingError", "");
+        try {
+          const checkout = await api("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan_id: plan.id }) });
+          await loadFedapay();
+          const widget = window.FedaPay.init({ public_key: checkout.public_key, environment: checkout.environment, locale: "fr", transaction: { id: checkout.transaction_id }, onComplete: async () => {
+            try { await api(`/api/billing/payments/${checkout.payment_id}/verify`, { method: "POST" }); account = await api("/api/me"); await billing(); }
+            catch (e) { error("billingError", e.message); }
+          }});
+          widget.open();
+        } catch (e) { error("billingError", e.message); }
+        finally { button.disabled = !data.checkout_ready; }
+      };
+      card.append(title, price, details, button);
+      if (!data.checkout_ready) { const note = document.createElement("small"); note.textContent = "Paiement en cours de configuration."; card.append(note); }
+      $("planGrid").append(card);
+    }
+    $("paymentList").replaceChildren();
+    if (!data.payments.length) $("paymentList").textContent = "Aucun paiement pour le moment.";
+    for (const payment of data.payments) {
+      const row = document.createElement("div"); row.className = "payment-row";
+      const label = document.createElement("span"); label.textContent = `${dateLabel(payment.created_at)} · ${money(payment.amount, payment.currency)} · ${paymentStatus(payment.status)}`;
+      row.append(label);
+      if (["pending", "declined", "canceled"].includes(payment.status)) {
+        const verify = document.createElement("button"); verify.type = "button"; verify.textContent = "Vérifier le paiement";
+        verify.onclick = async () => { try { await api(`/api/billing/payments/${payment.id}/verify`, { method: "POST" }); account = await api("/api/me"); await billing(); } catch (e) { error("billingError", e.message); } };
+        row.append(verify);
+      }
+      $("paymentList").append(row);
+    }
+  } catch (e) { error("billingError", e.message); }
 }
 
 function renderSites() {
@@ -153,15 +243,28 @@ document.addEventListener("click", async (event) => {
   if (action === "start") account ? show("createView") : auth("signup");
   if (action === "new-site") show("createView");
   if (action === "dashboard") dashboard();
+  if (action === "billing") billing();
   if (action === "admin") admin();
   if (action === "logout") { try { await api("/api/auth/logout", { method: "POST" }); } catch {} account = null; show("landing"); }
 });
 $("accountMenuButton").onclick = () => { const opened = $("privateNav").classList.toggle("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", String(opened)); };
+$("authHelp").onclick = () => auth("recover");
 
 $("authForm").addEventListener("submit", async (event) => {
   event.preventDefault(); error("authError", "");
   $("authSubmit").disabled = true;
-  try { await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("authEmail").value, password: $("authPassword").value }) }); account = await api("/api/me"); account.is_admin && !account.impersonating ? await admin() : await dashboard(); }
+  try {
+    if (authMode === "recover") {
+      await api("/api/auth/recovery", { method: "POST", body: JSON.stringify({ email: $("authEmail").value }) });
+      $("authLead").textContent = "Si cette adresse possède un compte, un lien a été envoyé. Vérifiez aussi vos courriers indésirables.";
+    } else if (authMode === "reset") {
+      await api("/api/auth/reset", { method: "POST", body: JSON.stringify({ token: resetToken, password: $("authPassword").value }) });
+      resetToken = null; auth("login"); $("authLead").textContent = "Mot de passe modifié. Connectez-vous avec le nouveau mot de passe.";
+    } else {
+      await api(authMode === "signup" ? "/api/auth/signup" : "/api/auth/login", { method: "POST", body: JSON.stringify({ email: $("authEmail").value, password: $("authPassword").value }) });
+      account = await api("/api/me"); account.is_admin && !account.impersonating ? await admin() : await dashboard();
+    }
+  }
   catch (e) { error("authError", e.message); }
   finally { $("authSubmit").disabled = false; }
 });
@@ -211,29 +314,127 @@ $("desktopTab").onclick = () => { $("previewArea").classList.remove("mobile"); $
 $("mobileTab").onclick = () => { $("previewArea").classList.add("mobile"); $("mobileTab").classList.add("selected"); $("desktopTab").classList.remove("selected"); };
 
 function adminCell(textValue) { const cell = document.createElement("span"); cell.textContent = textValue ?? "—"; return cell; }
+function adminField(label, name, value, type = "text") {
+  const wrapper = document.createElement("label"); wrapper.textContent = label;
+  const input = document.createElement("input"); input.name = name; input.type = type; input.value = value ?? ""; wrapper.append(input);
+  return wrapper;
+}
+function formValues(form) { return Object.fromEntries(new FormData(form)); }
+async function renderAdminSmtp() {
+  const data = await api("/api/admin/smtp");
+  const panel = $("adminDetail"); panel.replaceChildren(); panel.hidden = false; panel.classList.add("billing-admin");
+  const title = document.createElement("h2"); title.textContent = "E-mails de la plateforme";
+  const note = document.createElement("p"); note.textContent = "Ce SMTP sert à vérifier les adresses et à récupérer les comptes Wpsass. Les sites WordPress utilisent leurs propres paramètres. Sans SMTP, les inscriptions continuent et la vérification n’est pas exigée.";
+  const form = document.createElement("form"); form.className = "admin-form";
+  const enabledLabel = document.createElement("label"); enabledLabel.textContent = "Activer les e-mails de compte "; const enabled = document.createElement("input"); enabled.type = "checkbox"; enabled.name = "enabled"; enabled.checked = data.enabled; enabledLabel.append(enabled);
+  const tlsLabel = document.createElement("label"); tlsLabel.textContent = "Chiffrement"; const tls = document.createElement("select"); tls.name = "tls_mode";
+  for (const value of ["starttls", "ssl"]) { const option = document.createElement("option"); option.value = value; option.textContent = value; option.selected = data.tls_mode === value; tls.append(option); } tlsLabel.append(tls);
+  form.append(enabledLabel, adminField("Serveur SMTP", "host", data.host), adminField("Port", "port", data.port, "number"), tlsLabel,
+    adminField("Utilisateur SMTP (facultatif)", "username", data.username), adminField("Mot de passe SMTP (laisser vide pour conserver)", "password", "", "password"), adminField("Adresse expéditrice", "sender", data.sender, "email"));
+  const secret = document.createElement("small"); secret.textContent = data.password_configured ? "Mot de passe enregistré de façon chiffrée." : "Aucun mot de passe enregistré.";
+  const save = document.createElement("button"); save.type = "submit"; save.textContent = "Enregistrer le SMTP"; form.append(secret, save);
+  form.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(form); await api("/api/admin/smtp", { method: "PUT", body: JSON.stringify({ ...values, enabled: enabled.checked, port: Number(values.port), password: values.password || null, host: values.host || null, username: values.username || null, sender: values.sender || null }) }); await renderAdminSmtp(); } catch (e) { error("adminError", e.message); } };
+  const test = document.createElement("button"); test.type = "button"; test.textContent = "Envoyer un e-mail de test à mon adresse"; test.disabled = !data.ready;
+  test.onclick = async () => { try { await api("/api/admin/smtp/test", { method: "POST" }); note.textContent = "E-mail de test envoyé. Vérifiez votre boîte de réception."; } catch (e) { error("adminError", e.message); } };
+  panel.append(title, note, form, test);
+}
+async function adminUserAccess(user) {
+  try {
+    const data = await api("/api/admin/billing");
+    const panel = $("adminDetail"); panel.replaceChildren(); panel.hidden = false;
+    const title = document.createElement("h2"); title.textContent = `Accès de ${user.email}`;
+    const state = document.createElement("p"); state.textContent = `Essai : ${dateLabel(user.billing.trial_ends_at)} · Abonnement : ${dateLabel(user.billing.subscription_ends_at)} · ${user.billing.site_limit} site(s) · E-mail ${user.email_verified ? "vérifié" : "non vérifié"}.`;
+    const trialForm = document.createElement("form"); trialForm.className = "admin-form";
+    trialForm.append(adminField("Jours d’essai à partir d’aujourd’hui", "days_from_now", "7", "number"));
+    const trialSave = document.createElement("button"); trialSave.type = "submit"; trialSave.textContent = "Mettre à jour l’essai"; trialForm.append(trialSave);
+    trialForm.onsubmit = async (event) => { event.preventDefault(); try { await api(`/api/admin/users/${user.id}/trial`, { method: "POST", body: JSON.stringify({ days_from_now: Number(formValues(trialForm).days_from_now) }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+    const subForm = document.createElement("form"); subForm.className = "admin-form";
+    const label = document.createElement("label"); label.textContent = "Offre attribuée manuellement";
+    const select = document.createElement("select"); select.name = "plan_id";
+    for (const plan of data.plans) { const option = document.createElement("option"); option.value = plan.id; option.textContent = `${plan.name} · ${plan.site_limit} site(s)`; select.append(option); }
+    label.append(select); subForm.append(label, adminField("Durée accordée en jours", "days", "30", "number"));
+    const grant = document.createElement("button"); grant.type = "submit"; grant.textContent = "Attribuer un abonnement"; grant.disabled = !data.plans.length; subForm.append(grant);
+    subForm.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(subForm); await api(`/api/admin/users/${user.id}/subscription`, { method: "POST", body: JSON.stringify({ plan_id: values.plan_id, days: Number(values.days) }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+    panel.append(title, state, trialForm, subForm);
+    if (user.verification_required && !user.email_verified) {
+      const verified = document.createElement("button"); verified.type = "button"; verified.textContent = "Marquer l’e-mail comme vérifié";
+      verified.onclick = async () => { try { await api(`/api/admin/users/${user.id}/verify-email`, { method: "POST" }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+      panel.append(verified);
+    }
+    if (user.billing.subscribed) {
+      const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Désactiver l’abonnement";
+      cancel.onclick = async () => { try { await api(`/api/admin/users/${user.id}/subscription/cancel`, { method: "POST" }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+      panel.append(cancel);
+    }
+  } catch (e) { error("adminError", e.message); }
+}
+async function renderAdminBilling() {
+  const data = await api("/api/admin/billing");
+  const panel = $("adminDetail"); panel.replaceChildren(); panel.hidden = false; panel.classList.add("billing-admin");
+  const settingsTitle = document.createElement("h2"); settingsTitle.textContent = "Réglages commerciaux";
+  const settingsForm = document.createElement("form"); settingsForm.className = "admin-form";
+  settingsForm.append(adminField("Durée de l’essai en jours", "trial_days", data.settings.trial_days, "number"), adminField("Sites autorisés pendant l’essai", "trial_site_limit", data.settings.trial_site_limit, "number"), adminField("Capacité totale de sites sur ce serveur", "global_site_limit", data.settings.global_site_limit, "number"));
+  const envLabel = document.createElement("label"); envLabel.textContent = "Environnement FedaPay";
+  const env = document.createElement("select"); env.name = "fedapay_environment";
+  for (const value of ["sandbox", "live"]) { const option = document.createElement("option"); option.value = value; option.textContent = value; option.selected = value === data.settings.fedapay_environment; env.append(option); } envLabel.append(env);
+  settingsForm.append(envLabel, adminField("Clé publique FedaPay", "fedapay_public_key", data.settings.fedapay_public_key), adminField("Clé secrète FedaPay (laisser vide pour conserver)", "fedapay_secret_key", "", "password"));
+  const saved = document.createElement("small"); saved.textContent = data.settings.fedapay_secret_configured ? "Clé secrète configurée." : "Clé secrète manquante.";
+  const save = document.createElement("button"); save.type = "submit"; save.textContent = "Enregistrer les réglages"; settingsForm.append(saved, save);
+  settingsForm.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(settingsForm); await api("/api/admin/billing/settings", { method: "PUT", body: JSON.stringify({ ...values, trial_days: Number(values.trial_days), trial_site_limit: Number(values.trial_site_limit), global_site_limit: Number(values.global_site_limit), fedapay_secret_key: values.fedapay_secret_key || null }) }); await renderAdminBilling(); } catch (e) { error("adminError", e.message); } };
+  const webhook = document.createElement("div"); webhook.className = "webhook-box";
+  const webhookTitle = document.createElement("h3"); webhookTitle.textContent = "Webhook FedaPay";
+  const instructions = document.createElement("p"); instructions.textContent = `URL : ${data.settings.webhook_url}. Configurez les événements transaction.approved et transaction.updated, puis ajoutez l’en-tête personnalisé X-Wpsass-Webhook-Key dans FedaPay. Autorisez aussi le domaine wpsass.it-sefako.com dans Applications avant de lancer Checkout.js.`;
+  const rotate = document.createElement("button"); rotate.type = "button"; rotate.textContent = data.settings.webhook_configured ? "Renouveler la clé du webhook" : "Créer la clé du webhook";
+  rotate.onclick = async () => { try { const result = await api("/api/admin/billing/webhook-token", { method: "POST" }); const field = document.createElement("input"); field.readOnly = true; field.value = result.token; field.setAttribute("aria-label", "Clé du webhook à copier maintenant"); webhook.append(field); field.select(); rotate.disabled = true; } catch (e) { error("adminError", e.message); } };
+  webhook.append(webhookTitle, instructions, rotate);
+  const plansTitle = document.createElement("h2"); plansTitle.textContent = "Offres";
+  const planForm = document.createElement("form"); planForm.className = "admin-form"; planForm.dataset.planId = "";
+  planForm.append(adminField("Nom de l’offre", "name", ""), adminField("Prix entier", "amount", "", "number"), adminField("Devise ISO", "currency", "XOF"), adminField("Durée en jours", "duration_days", "30", "number"), adminField("Nombre maximal de sites", "site_limit", "3", "number"));
+  const enabledLabel = document.createElement("label"); enabledLabel.textContent = "Offre visible aux clients "; const enabled = document.createElement("input"); enabled.type = "checkbox"; enabled.name = "enabled"; enabledLabel.append(enabled); planForm.append(enabledLabel);
+  const planSave = document.createElement("button"); planSave.type = "submit"; planSave.textContent = "Créer l’offre"; planForm.append(planSave);
+  planForm.onsubmit = async (event) => { event.preventDefault(); try { const v = formValues(planForm); const body = { name: v.name, amount: Number(v.amount), currency: v.currency.toUpperCase(), duration_days: Number(v.duration_days), site_limit: Number(v.site_limit), enabled: enabled.checked }; await api(planForm.dataset.planId ? `/api/admin/billing/plans/${planForm.dataset.planId}` : "/api/admin/billing/plans", { method: planForm.dataset.planId ? "PUT" : "POST", body: JSON.stringify(body) }); await renderAdminBilling(); } catch (e) { error("adminError", e.message); } };
+  const planList = document.createElement("div"); planList.className = "plan-list";
+  for (const plan of data.plans) {
+    const line = document.createElement("div"); line.className = "payment-row";
+    const text = document.createElement("span"); text.textContent = `${plan.name} · ${money(plan.amount, plan.currency)} / ${plan.duration_days} jours · ${plan.site_limit} site(s) · ${plan.enabled ? "visible" : "masquée"}`;
+    const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Modifier"; edit.onclick = () => { planForm.dataset.planId = plan.id; for (const [key, value] of Object.entries(plan)) { const input = planForm.elements.namedItem(key); if (input && key !== "enabled") input.value = value; } enabled.checked = plan.enabled; planSave.textContent = "Enregistrer l’offre"; planForm.scrollIntoView({ behavior: "smooth" }); };
+    line.append(text, edit); planList.append(line);
+  }
+  panel.append(settingsTitle, settingsForm, webhook, plansTitle, planList, planForm);
+  $("adminTable").replaceChildren();
+  const paymentsTitle = document.createElement("h2"); paymentsTitle.textContent = "Paiements récents"; $("adminTable").append(paymentsTitle);
+  for (const payment of data.payments) { const row = document.createElement("div"); row.className = "payment-row"; const label = document.createElement("span"); label.textContent = `${payment.email} · ${money(payment.amount, payment.currency)} · ${paymentStatus(payment.status)} · ${dateLabel(payment.created_at)}`; row.append(label); if (["pending", "declined", "canceled"].includes(payment.status)) { const button = document.createElement("button"); button.type = "button"; button.textContent = "Vérifier chez FedaPay"; button.onclick = async () => { try { await api(`/api/admin/billing/payments/${payment.id}/verify`, { method: "POST" }); await renderAdminBilling(); } catch (e) { error("adminError", e.message); } }; row.append(button); } $("adminTable").append(row); }
+  const subsTitle = document.createElement("h2"); subsTitle.textContent = "Abonnements"; $("adminTable").append(subsTitle);
+  for (const sub of data.subscriptions) { const row = document.createElement("div"); row.className = "payment-row"; row.textContent = `${sub.email} · ${sub.status} · jusqu’au ${dateLabel(sub.current_period_end)} · ${sub.site_limit} site(s)`; $("adminTable").append(row); }
+}
 async function admin() {
   if (!account?.is_admin) return dashboard();
   show("adminView"); error("adminError", "");
   try {
     const metrics = await api("/api/admin/overview");
     $("adminMetrics").replaceChildren();
-    for (const [label, value] of [["Clients", metrics.users], ["Sites", metrics.sites], ["En ligne", metrics.published], ["En échec", metrics.failed], ["En attente", metrics.pending_jobs], ["En cours", metrics.running_jobs]]) {
+    for (const [label, value] of [["Clients", metrics.users], ["Sites", metrics.sites], ["En ligne", metrics.published], ["En échec", metrics.failed], ["En attente", metrics.pending_jobs], ["En cours", metrics.running_jobs], ["Abonnements", metrics.active_subscriptions], ["Paiements", metrics.paid_payments]]) {
       const card = document.createElement("div"); const number = document.createElement("strong"); number.textContent = value; const name = document.createElement("span"); name.textContent = label; card.append(number, name); $("adminMetrics").append(card);
     }
     await renderAdminTab();
   } catch (e) { error("adminError", e.message); }
 }
 async function renderAdminTab() {
-  $("adminDetail").hidden = true; $("adminTable").replaceChildren();
+  $("adminDetail").hidden = true; $("adminDetail").classList.toggle("billing-admin", adminTab === "billing"); $("adminTable").replaceChildren();
+  $("adminMetrics").hidden = ["billing", "smtp"].includes(adminTab);
+  $("adminTable").hidden = adminTab === "smtp";
+  if (["billing", "smtp"].includes(adminTab)) $("adminTable").before($("adminDetail")); else $("adminTable").after($("adminDetail"));
   document.querySelectorAll("[data-admin-tab]").forEach((tab) => tab.classList.toggle("selected", tab.dataset.adminTab === adminTab));
   $("adminSearch").hidden = adminTab !== "users";
   try {
+    if (adminTab === "billing") { await renderAdminBilling(); return; }
+    if (adminTab === "smtp") { await renderAdminSmtp(); return; }
     if (adminTab === "users") {
       const users = await api(`/api/admin/users?search=${encodeURIComponent($("adminSearch").value)}`);
       for (const user of users) {
         const row = document.createElement("div"); row.className = "admin-row";
         row.append(adminCell(user.email), adminCell(user.is_admin ? "Administrateur" : (user.is_disabled ? "Suspendu" : "Client")), adminCell(`${user.sites} site(s)`), adminCell(new Date(user.created_at).toLocaleDateString("fr-FR")));
-        if (!user.is_admin) { const actions = document.createElement("div"); actions.className = "admin-actions"; const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } }; const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } }; actions.append(button, toggle); row.append(actions); }
+        if (!user.is_admin) { const actions = document.createElement("div"); actions.className = "admin-actions"; const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } }; const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } }; const access = document.createElement("button"); access.type = "button"; access.textContent = "Accès / essai"; access.onclick = () => adminUserAccess(user); actions.append(button, toggle, access); row.append(actions); }
         $("adminTable").append(row);
       }
     } else if (adminTab === "sites") {
@@ -278,4 +479,14 @@ if (Recognition) {
   $("voiceButton").onclick = () => { recognition.lang = selectedSite?.language?.replace("_", "-") || "fr-FR"; recognition.start(); $("voiceButton").classList.add("recording"); $("voiceHint").textContent = "Écoute en cours…"; };
 } else { $("voiceButton").hidden = true; $("voiceHint").textContent = "Dictée indisponible sur ce navigateur"; }
 
-(async () => { try { account = await api("/api/me"); account.is_admin && !account.impersonating ? admin() : dashboard(); } catch { show("landing"); } })();
+(async () => {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (fragment.has("reset")) { resetToken = fragment.get("reset"); history.replaceState(null, "", location.pathname + location.search); auth("reset"); return; }
+  if (fragment.has("verify")) {
+    const token = fragment.get("verify"); history.replaceState(null, "", location.pathname + location.search);
+    try { await api("/api/auth/verify", { method: "POST", body: JSON.stringify({ token }) }); try { account = await api("/api/me"); await dashboard(); } catch { auth("login"); $("authLead").textContent = "Adresse vérifiée. Connectez-vous pour continuer."; } }
+    catch (e) { auth("login"); $("authLead").textContent = e.message; }
+    return;
+  }
+  try { account = await api("/api/me"); if (new URLSearchParams(location.search).get("billing") === "return") { history.replaceState(null, "", "/"); billing(true); } else account.is_admin && !account.impersonating ? admin() : dashboard(); } catch { show("landing"); }
+})();

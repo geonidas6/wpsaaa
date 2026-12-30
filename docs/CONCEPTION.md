@@ -80,6 +80,8 @@ Les événements visibles ont un ordre stable, une cause, un statut et éventuel
 
 Ces références documentent les interfaces ; leur comportement exact doit être vérifié contre les versions épinglées lors de l'implémentation.
 
-## 9. Décisions produit encore ouvertes
+## 9. Modèle commercial et décisions restantes
 
-Le modèle de facturation de Wpsass n'a pas été défini. Avant d'implémenter abonnement, paiement, quotas commerciaux ou suspension pour impayé, demander s'il s'agit d'un service gratuit, d'un abonnement ou d'un paiement par site. Les choix de fournisseur d'e-mails, de génération d'images et de paiement WooCommerce peuvent être configurables et ne doivent pas empêcher les parcours sans ces intégrations. La procédure d'installation du provisionneur hôte reste un prérequis technique à vérifier sur l'infrastructure réelle.
+L'essai gratuit dure sept jours. Les abonnements sont payés via FedaPay, avec offres, tarifs, devises, limites de sites et durée de période configurables par l'administrateur. Une transaction Checkout.js est créée par l'API, puis son état est relu directement chez FedaPay avant toute activation. Les événements webhook sont protégés par un en-tête secret et revérifiés auprès de l'API ; les tentatives répétées ne prolongent pas deux fois l'abonnement. Un paiement sandbox n'ouvre aucun droit de production. Les renouvellements sont manuels jusqu'à décision explicite sur un prélèvement récurrent et confirmation d'une interface FedaPay adaptée.
+
+Les prix, les offres commerciales, les clés FedaPay et l'autorisation du domaine marchand doivent encore être fournis. Le comportement des sites existants après expiration de l'essai ou de l'abonnement reste à décider : pour l'instant, les nouvelles créations et modifications IA sont bloquées, mais les sites existants et l'accès WordPress restent disponibles. Les choix de fournisseur d'e-mails, de génération d'images et de paiement WooCommerce peuvent être configurables et ne doivent pas empêcher les parcours sans ces intégrations.

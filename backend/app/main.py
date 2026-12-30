@@ -18,14 +18,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import httpx
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select, func, text as sql_text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, select, func, text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from .mailer import send_mail
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql+asyncpg://wpsass:wpsass@db:5432/wpsass")
@@ -57,6 +59,82 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(default=False)
     is_disabled: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verification_required: Mapped[bool] = mapped_column(default=False)
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SmtpSettings(Base):
+    __tablename__ = "smtp_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(default=False)
+    host: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    port: Mapped[int] = mapped_column(Integer, default=587)
+    tls_mode: Mapped[str] = mapped_column(String(16), default="starttls")
+    username: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    password_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sender: Mapped[str | None] = mapped_column(String(320), nullable=True)
+
+
+class AuthToken(Base):
+    __tablename__ = "auth_tokens"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    purpose: Mapped[str] = mapped_column(String(20))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class BillingSettings(Base):
+    __tablename__ = "billing_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    trial_days: Mapped[int] = mapped_column(Integer, default=7)
+    trial_site_limit: Mapped[int] = mapped_column(Integer, default=3)
+    global_site_limit: Mapped[int] = mapped_column(Integer, default=3)
+    fedapay_environment: Mapped[str] = mapped_column(String(16), default="sandbox")
+    fedapay_public_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fedapay_secret_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    webhook_token_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Plan(Base):
+    __tablename__ = "plans"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    name: Mapped[str] = mapped_column(String(100))
+    amount: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3), default="XOF")
+    duration_days: Mapped[int] = mapped_column(Integer, default=30)
+    site_limit: Mapped[int] = mapped_column(Integer, default=3)
+    enabled: Mapped[bool] = mapped_column(default=False)
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id"))
+    site_limit: Mapped[int] = mapped_column(Integer)
+    current_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    last_payment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id"))
+    provider_transaction_id: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    provider_secret_ciphertext: Mapped[str] = mapped_column(Text)
+    environment: Mapped[str] = mapped_column(String(16))
+    amount: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3))
+    duration_days: Mapped[int] = mapped_column(Integer)
+    site_limit: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20), default="creating")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class LoginSession(Base):
@@ -151,8 +229,61 @@ class LoginIn(BaseModel):
     password: str
 
 
+class EmailIn(BaseModel):
+    email: EmailStr
+
+
+class TokenIn(BaseModel):
+    token: str = Field(min_length=30, max_length=200)
+
+
+class ResetPasswordIn(TokenIn):
+    password: str = Field(min_length=12, max_length=256)
+
+
+class SmtpSettingsIn(BaseModel):
+    enabled: bool = False
+    host: str | None = Field(default=None, max_length=253, pattern=r"^[A-Za-z0-9.-]*$")
+    port: int = Field(default=587, ge=1, le=65535)
+    tls_mode: str = Field(default="starttls", pattern="^(starttls|ssl)$")
+    username: str | None = Field(default=None, max_length=320)
+    password: str | None = Field(default=None, max_length=300)
+    sender: EmailStr | None = None
+
+
 class AdminUserUpdate(BaseModel):
     disabled: bool
+
+
+class BillingSettingsIn(BaseModel):
+    trial_days: int = Field(ge=1, le=90)
+    trial_site_limit: int = Field(ge=1, le=100)
+    global_site_limit: int = Field(ge=1, le=1000)
+    fedapay_environment: str = Field(pattern="^(sandbox|live)$")
+    fedapay_public_key: str | None = Field(default=None, max_length=200)
+    fedapay_secret_key: str | None = Field(default=None, max_length=300)
+
+
+class PlanIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    amount: int = Field(ge=1, le=100000000)
+    currency: str = Field(default="XOF", pattern="^[A-Z]{3}$")
+    duration_days: int = Field(ge=1, le=366)
+    site_limit: int = Field(ge=1, le=100)
+    enabled: bool = False
+
+
+class CheckoutIn(BaseModel):
+    plan_id: str
+
+
+class AdminSubscriptionGrantIn(BaseModel):
+    plan_id: str
+    days: int = Field(ge=1, le=366)
+
+
+class AdminTrialIn(BaseModel):
+    days_from_now: int = Field(ge=0, le=90)
 
 
 class SiteIn(BaseModel):
@@ -220,6 +351,123 @@ def decrypt_site_credentials(site_id: str, encrypted: str) -> dict:
     return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], site_id.encode()))
 
 
+def encrypt_billing_secret(label: str, value: str) -> str:
+    key = hashlib.sha256((PROVISIONER_TOKEN + ":billing").encode()).digest()
+    nonce = secrets.token_bytes(12)
+    return base64.urlsafe_b64encode(nonce + AESGCM(key).encrypt(nonce, value.encode(), label.encode())).decode()
+
+
+def decrypt_billing_secret(label: str, value: str | None) -> str | None:
+    if not value:
+        return None
+    key = hashlib.sha256((PROVISIONER_TOKEN + ":billing").encode()).digest()
+    raw = base64.urlsafe_b64decode(value)
+    return AESGCM(key).decrypt(raw[:12], raw[12:], label.encode()).decode()
+
+
+def plan_json(plan: Plan) -> dict:
+    return {"id": plan.id, "name": plan.name, "amount": plan.amount, "currency": plan.currency,
+            "duration_days": plan.duration_days, "site_limit": plan.site_limit, "enabled": plan.enabled}
+
+
+async def settings_row(session: AsyncSession) -> BillingSettings:
+    row = await session.get(BillingSettings, 1)
+    if not row:
+        row = BillingSettings(id=1, trial_days=7, trial_site_limit=3, global_site_limit=MAX_TOTAL_SITES, fedapay_environment="sandbox")
+        session.add(row)
+        await session.flush()
+    return row
+
+
+async def smtp_settings_row(session: AsyncSession) -> SmtpSettings:
+    row = await session.get(SmtpSettings, 1)
+    if not row:
+        row = SmtpSettings(id=1, enabled=False, port=587, tls_mode="starttls")
+        session.add(row)
+        await session.flush()
+    return row
+
+
+def smtp_ready(settings: SmtpSettings) -> bool:
+    return bool(settings.enabled and settings.host and settings.sender and (not settings.username or settings.password_ciphertext))
+
+
+async def issue_auth_email(user: User, purpose: str, session: AsyncSession) -> bool:
+    settings = await smtp_settings_row(session)
+    if not smtp_ready(settings):
+        raise HTTPException(503, "L'envoi d'e-mails n'est pas encore configuré")
+    recent = await session.scalar(select(AuthToken).where(AuthToken.user_id == user.id, AuthToken.purpose == purpose).order_by(AuthToken.created_at.desc()).limit(1))
+    if recent and recent.used_at is None and recent.created_at > now() - timedelta(minutes=2):
+        return False
+    previous = (await session.scalars(select(AuthToken).where(AuthToken.user_id == user.id,
+        AuthToken.purpose == purpose, AuthToken.used_at.is_(None)))).all()
+    for token in previous:
+        token.used_at = now()
+    raw = secrets.token_urlsafe(48)
+    record = AuthToken(user_id=user.id, purpose=purpose, token_hash=token_hash(raw),
+        expires_at=now() + timedelta(hours=1 if purpose == "verify" else 0, minutes=30 if purpose == "reset" else 0))
+    session.add(record)
+    await session.commit()
+    link = f"{PUBLIC_URL}/#{purpose}={raw}"
+    subject = "Vérifiez votre adresse Wpsass" if purpose == "verify" else "Réinitialisez votre mot de passe Wpsass"
+    body = ("Ouvrez ce lien pour vérifier votre adresse :\n" if purpose == "verify" else "Ouvrez ce lien pour choisir un nouveau mot de passe :\n") + link + "\n\nCe lien expire bientôt et ne peut servir qu'une fois."
+    password = decrypt_billing_secret("smtp_password", settings.password_ciphertext)
+    try:
+        await asyncio.to_thread(send_mail, host=settings.host, port=settings.port, tls_mode=settings.tls_mode,
+            username=settings.username, password=password, sender=settings.sender, recipient=user.email,
+            subject=subject, body=body)
+    except Exception as exc:
+        record.used_at = now()
+        await session.commit()
+        raise HTTPException(502, "L'e-mail n'a pas pu être envoyé. Réessayez plus tard") from exc
+    return True
+
+
+async def entitlement(user: User, session: AsyncSession) -> dict:
+    settings = await settings_row(session)
+    subscription = await session.get(Subscription, user.id)
+    subscribed = bool(subscription and subscription.status == "active" and subscription.current_period_end > now())
+    trial_active = bool(user.trial_ends_at and user.trial_ends_at > now())
+    return {"active": user.is_admin or trial_active or subscribed,
+            "trial_ends_at": user.trial_ends_at.isoformat() if user.trial_ends_at else None,
+            "trial_active": trial_active, "subscribed": subscribed,
+            "subscription_ends_at": subscription.current_period_end.isoformat() if subscription else None,
+            "site_limit": subscription.site_limit if subscribed else settings.trial_site_limit}
+
+
+def fedapay_api_base(environment: str) -> str:
+    return "https://api.fedapay.com/v1" if environment == "live" else "https://sandbox-api.fedapay.com/v1"
+
+
+async def fedapay_request(environment: str, secret: str, method: str, path: str, payload: dict | None = None) -> dict:
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.request(method, fedapay_api_base(environment) + path,
+                headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}, json=payload)
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("Invalid FedaPay response")
+            return result
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "FedaPay est momentanément indisponible") from exc
+
+
+def fedapay_transaction(data: dict) -> dict:
+    # The API reference returns a transaction object; older SDKs wrap it.
+    for key in ("transaction", "v1/transaction"):
+        if isinstance(data.get(key), dict):
+            return data[key]
+    return data
+
+
+def payment_json(payment: Payment) -> dict:
+    return {"id": payment.id, "plan_id": payment.plan_id, "amount": payment.amount,
+            "currency": payment.currency, "status": payment.status,
+            "created_at": payment.created_at.isoformat(),
+            "paid_at": payment.paid_at.isoformat() if payment.paid_at else None}
+
+
 def slugify(name: str) -> str:
     clean = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
     clean = re.sub(r"[^a-z0-9]+", "-", clean).strip("-")[:44].strip("-")
@@ -271,6 +519,14 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS admin_credentials_ciphertext text"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_disabled boolean NOT NULL DEFAULT false"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at timestamptz"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_required boolean NOT NULL DEFAULT false"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at timestamptz"))
+        await conn.execute(sql_text("UPDATE users SET trial_ends_at = now() + interval '7 days' WHERE trial_ends_at IS NULL AND is_admin = false"))
+        await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS global_site_limit integer NOT NULL DEFAULT 3"))
+        await conn.execute(sql_text("INSERT INTO billing_settings (id, trial_days, trial_site_limit, global_site_limit, fedapay_environment) VALUES (1, 7, 3, :limit, 'sandbox') ON CONFLICT (id) DO NOTHING"), {"limit": MAX_TOTAL_SITES})
+        await conn.execute(sql_text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_payment_id varchar(36)"))
+        await conn.execute(sql_text("INSERT INTO smtp_settings (id, enabled, port, tls_mode) VALUES (1, false, 587, 'starttls') ON CONFLICT (id) DO NOTHING"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
         await conn.execute(sql_text("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE status = 'running' AND lease_until IS NULL"))
     yield
@@ -371,14 +627,22 @@ async def signup(data: SignupIn, request: Request, response: Response, session: 
     await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:email))"), {"email": email})
     if await session.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(409, "Un compte utilise déjà cette adresse")
-    user = User(email=email, password_hash=hash_password(data.password))
+    settings = await settings_row(session)
+    smtp = await smtp_settings_row(session)
+    user = User(email=email, password_hash=hash_password(data.password), trial_ends_at=now() + timedelta(days=settings.trial_days), verification_required=smtp_ready(smtp))
     session.add(user)
     await session.flush()
     token = secrets.token_urlsafe(48)
     session.add(LoginSession(user_id=user.id, token_hash=token_hash(token), expires_at=now() + timedelta(days=SESSION_DAYS)))
     await session.commit()
     set_login_cookie(response, token)
-    return {"id": user.id, "email": user.email}
+    sent = False
+    if user.verification_required:
+        try:
+            sent = await issue_auth_email(user, "verify", session)
+        except HTTPException:
+            pass  # The account and trial still exist; the user can request a new link.
+    return {"id": user.id, "email": user.email, "verification_sent": sent}
 
 
 @app.post("/api/auth/login")
@@ -424,10 +688,194 @@ async def logout(request: Request, response: Response, session: Annotated[AsyncS
     return {"ok": True}
 
 
+@app.get("/api/auth/capabilities")
+async def auth_capabilities(session: Annotated[AsyncSession, Depends(db)]):
+    return {"email_delivery": smtp_ready(await smtp_settings_row(session))}
+
+
+@app.post("/api/auth/verification/request")
+async def request_verification(request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    if user.email_verified_at:
+        return {"ok": True}
+    sent = await issue_auth_email(user, "verify", session)
+    return {"ok": True, "sent": sent}
+
+
+@app.post("/api/auth/verify")
+async def verify_email(data: TokenIn, request: Request, session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    row = await session.scalar(select(AuthToken).where(AuthToken.token_hash == token_hash(data.token), AuthToken.purpose == "verify").with_for_update())
+    if not row or row.used_at or row.expires_at <= now():
+        raise HTTPException(400, "Lien de vérification invalide ou expiré")
+    user = await session.get(User, row.user_id)
+    if not user:
+        raise HTTPException(400, "Lien de vérification invalide")
+    user.email_verified_at = now()
+    row.used_at = now()
+    await session.commit()
+    return {"ok": True}
+
+
+@app.post("/api/auth/recovery")
+async def request_recovery(data: EmailIn, request: Request, session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    if not smtp_ready(await smtp_settings_row(session)):
+        raise HTTPException(503, "La récupération par e-mail n'est pas encore configurée")
+    user = await session.scalar(select(User).where(User.email == data.email.lower().strip(), User.is_disabled == False))  # noqa: E712
+    if user:
+        try:
+            await issue_auth_email(user, "reset", session)
+        except HTTPException:
+            pass  # Keep the same response for known and unknown addresses.
+    return {"ok": True}
+
+
+@app.post("/api/auth/reset")
+async def reset_password(data: ResetPasswordIn, request: Request, session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    row = await session.scalar(select(AuthToken).where(AuthToken.token_hash == token_hash(data.token), AuthToken.purpose == "reset").with_for_update())
+    if not row or row.used_at or row.expires_at <= now():
+        raise HTTPException(400, "Lien de récupération invalide ou expiré")
+    user = await session.get(User, row.user_id)
+    if not user or user.is_disabled:
+        raise HTTPException(400, "Lien de récupération invalide")
+    user.password_hash = hash_password(data.password)
+    row.used_at = now()
+    await session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
+    await session.commit()
+    return {"ok": True}
+
+
 @app.get("/api/me")
-async def me(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)]):
+async def me(identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
     actor, user, login_session = identity
-    return {"id": user.id, "email": user.email, "is_admin": actor.is_admin, "impersonating": bool(login_session.impersonated_user_id), "actor_email": actor.email if login_session.impersonated_user_id else None}
+    return {"id": user.id, "email": user.email, "is_admin": actor.is_admin, "impersonating": bool(login_session.impersonated_user_id), "actor_email": actor.email if login_session.impersonated_user_id else None, "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)}
+
+
+@app.get("/api/billing")
+async def billing_summary(user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    settings = await settings_row(session)
+    plans = (await session.scalars(select(Plan).where(Plan.enabled == True).order_by(Plan.amount))).all()  # noqa: E712
+    payments = (await session.scalars(select(Payment).where(Payment.user_id == user.id).order_by(Payment.created_at.desc()).limit(50))).all()
+    return {"entitlement": await entitlement(user, session), "plans": [plan_json(p) for p in plans],
+            "payments": [payment_json(p) for p in payments],
+            "checkout_ready": bool(settings.fedapay_public_key and settings.fedapay_secret_ciphertext),
+            "environment": settings.fedapay_environment}
+
+
+@app.post("/api/billing/checkout")
+async def billing_checkout(data: CheckoutIn, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    settings = await settings_row(session)
+    plan = await session.get(Plan, data.plan_id)
+    if not plan or not plan.enabled:
+        raise HTTPException(404, "Offre introuvable")
+    secret = decrypt_billing_secret("fedapay_secret", settings.fedapay_secret_ciphertext)
+    if not secret or not settings.fedapay_public_key:
+        raise HTTPException(503, "Le paiement n'est pas encore configuré")
+    payment_id = uid()
+    payment = Payment(id=payment_id, user_id=user.id, plan_id=plan.id,
+        provider_secret_ciphertext=encrypt_billing_secret(f"payment:{payment_id}", secret),
+        environment=settings.fedapay_environment, amount=plan.amount, currency=plan.currency,
+        duration_days=plan.duration_days, site_limit=plan.site_limit)
+    session.add(payment)
+    await session.commit()
+    try:
+        data_out = fedapay_transaction(await fedapay_request(settings.fedapay_environment, secret, "POST", "/transactions", {
+            "description": f"Abonnement Wpsass {plan.name}", "amount": plan.amount,
+            "currency": {"iso": plan.currency}, "callback_url": f"{PUBLIC_URL}/?billing=return",
+            "custom_metadata": {"wpsass_payment_id": payment.id}, "customer": {"email": user.email},
+        }))
+        transaction_id = data_out.get("id")
+        if not str(transaction_id).isdigit():
+            raise HTTPException(502, "Réponse de paiement invalide")
+        payment.provider_transaction_id = str(transaction_id)
+        payment.status = "pending"
+        await session.commit()
+        return {"payment_id": payment.id, "transaction_id": int(transaction_id),
+                "public_key": settings.fedapay_public_key, "environment": settings.fedapay_environment}
+    except Exception:
+        payment.status = "failed"
+        await session.commit()
+        raise
+
+
+async def reconcile_payment(payment: Payment, session: AsyncSession) -> dict:
+    if not payment.provider_transaction_id:
+        raise HTTPException(409, "Transaction en cours de création")
+    secret = decrypt_billing_secret(f"payment:{payment.id}", payment.provider_secret_ciphertext)
+    transaction = fedapay_transaction(await fedapay_request(payment.environment, secret, "GET", f"/transactions/{payment.provider_transaction_id}"))
+    if str(transaction.get("id")) != payment.provider_transaction_id or transaction.get("amount") != payment.amount:
+        raise HTTPException(502, "La transaction FedaPay ne correspond pas à la commande")
+    currency = transaction.get("currency")
+    if isinstance(currency, dict) and currency.get("iso") and currency["iso"] != payment.currency:
+        raise HTTPException(502, "La devise FedaPay ne correspond pas à la commande")
+    metadata = transaction.get("custom_metadata")
+    if isinstance(metadata, dict) and metadata.get("wpsass_payment_id") and metadata["wpsass_payment_id"] != payment.id:
+        raise HTTPException(502, "La référence FedaPay ne correspond pas à la commande")
+    provider_status = str(transaction.get("status", ""))
+    # Lock after the network request: webhook retries and browser checks can arrive together.
+    row = await session.scalar(select(Payment).where(Payment.id == payment.id).with_for_update())
+    if provider_status in {"approved", "transferred"} and row.environment == "sandbox":
+        row.status = "test_paid"
+    elif provider_status in {"approved", "transferred"} and row.status not in {"paid", "refunded"}:
+        owner = await session.get(User, row.user_id)
+        subscription = await session.get(Subscription, row.user_id, with_for_update=True)
+        start = max(now(), owner.trial_ends_at or now(), subscription.current_period_end if subscription and subscription.status == "active" else now())
+        if not subscription:
+            subscription = Subscription(user_id=row.user_id, plan_id=row.plan_id, site_limit=row.site_limit,
+                current_period_end=start + timedelta(days=row.duration_days), status="active", last_payment_id=row.id)
+            session.add(subscription)
+        else:
+            subscription.plan_id = row.plan_id
+            subscription.site_limit = row.site_limit
+            subscription.current_period_end = start + timedelta(days=row.duration_days)
+            subscription.status = "active"
+            subscription.last_payment_id = row.id
+        row.status = "paid"
+        row.paid_at = now()
+        session.add(AuditEvent(actor_user_id=row.user_id, action="subscription_payment_verified", target_user_id=row.user_id))
+    elif provider_status == "refunded" and row.status == "test_paid":
+        row.status = "refunded"
+    elif provider_status == "refunded" and row.status == "paid":
+        row.status = "refunded"
+        subscription = await session.get(Subscription, row.user_id, with_for_update=True)
+        if subscription and subscription.last_payment_id == row.id:
+            subscription.status = "canceled"
+        session.add(AuditEvent(actor_user_id=row.user_id, action="subscription_payment_refunded", target_user_id=row.user_id))
+    elif row.status not in {"paid", "refunded"} and provider_status in {"pending", "declined", "canceled", "expired"}:
+        row.status = provider_status
+    await session.commit()
+    return {"payment": payment_json(row), "provider_status": provider_status}
+
+
+@app.post("/api/billing/payments/{payment_id}/verify")
+async def billing_verify(payment_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    payment = await session.scalar(select(Payment).where(Payment.id == payment_id, Payment.user_id == user.id))
+    if not payment:
+        raise HTTPException(404, "Paiement introuvable")
+    return await reconcile_payment(payment, session)
+
+
+@app.post("/api/billing/fedapay/webhook")
+async def fedapay_webhook(request: Request, session: Annotated[AsyncSession, Depends(db)], x_wpsass_webhook_key: str | None = Header(default=None)):
+    settings = await settings_row(session)
+    expected = decrypt_billing_secret("webhook_token", settings.webhook_token_ciphertext)
+    if not expected or not x_wpsass_webhook_key or not hmac.compare_digest(expected, x_wpsass_webhook_key):
+        raise HTTPException(403, "Webhook refusé")
+    try:
+        event = await request.json()
+        transaction_id = str(event.get("object", {}).get("id", ""))
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(400, "Événement invalide") from None
+    if not transaction_id.isdigit():
+        raise HTTPException(400, "Transaction invalide")
+    payment = await session.scalar(select(Payment).where(Payment.provider_transaction_id == transaction_id))
+    if payment:
+        await reconcile_payment(payment, session)
+    return {"received": True}
 
 
 @app.get("/api/sites")
@@ -447,10 +895,15 @@ async def create_site(data: SiteIn, request: Request, user: Annotated[User, Depe
         existing = await session.scalar(select(Site).where(Site.user_id == user.id, Site.request_key == idempotency_key))
         if existing:
             return site_json(existing)
-    if (await session.scalar(select(func.count(Site.id)))) >= MAX_TOTAL_SITES:
+    access = await entitlement(user, session)
+    if user.verification_required and not user.email_verified_at:
+        raise HTTPException(403, "Vérifiez votre adresse e-mail avant de créer un site")
+    if not access["active"]:
+        raise HTTPException(402, "Votre essai est terminé. Choisissez un abonnement pour créer un site")
+    if (await session.scalar(select(func.count(Site.id)))) >= (await settings_row(session)).global_site_limit:
         raise HTTPException(503, "La capacité de création est momentanément atteinte")
-    if (await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))) >= 3:
-        raise HTTPException(429, "Limite de trois sites par compte atteinte")
+    if (await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))) >= access["site_limit"]:
+        raise HTTPException(429, "Limite de sites de votre offre atteinte")
     base = slugify(data.name)
     reserved = {"wpsass", "ade", "www", "api", "admin", "preview", "mail", "ftp"}
     slug = base
@@ -495,8 +948,8 @@ async def retry_site(site_id: str, request: Request, user: Annotated[User, Depen
 async def wp_admin_ticket(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     site = await owned_site(site_id, user, session)
-    if site.status in {"reserved", "provisioning"}:
-        raise HTTPException(409, "WordPress est encore en préparation")
+    if site.status in {"reserved", "provisioning", "stopped", "stopping", "starting"}:
+        raise HTTPException(409, "WordPress n'est pas disponible pour le moment")
     data = {"site": site.id, "exp": int(now().timestamp()) + 60, "nonce": secrets.token_urlsafe(18)}
     payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
     signature = hmac.new(sso_secret(site.id).encode(), payload.encode(), hashlib.sha256).hexdigest()
@@ -539,6 +992,10 @@ async def messages(site_id: str, user: Annotated[User, Depends(current_user)], s
 async def add_message(site_id: str, data: MessageIn, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     site = await owned_site(site_id, user, session)
+    if user.verification_required and not user.email_verified_at:
+        raise HTTPException(403, "Vérifiez votre adresse e-mail pour continuer")
+    if not (await entitlement(user, session))["active"]:
+        raise HTTPException(402, "Votre essai est terminé. Choisissez un abonnement pour modifier ce site")
     await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
     queued = await session.scalar(select(func.count(Job.id)).where(Job.site_id == site.id, Job.kind == "build", Job.status == "pending"))
     if queued >= 10:
@@ -715,6 +1172,8 @@ async def admin_overview(_: Annotated[User, Depends(admin_actor)], session: Anno
         "failed": await session.scalar(select(func.count(Site.id)).where(Site.status == "failed")),
         "pending_jobs": await session.scalar(select(func.count(Job.id)).where(Job.status == "pending")),
         "running_jobs": await session.scalar(select(func.count(Job.id)).where(Job.status == "running")),
+        "paid_payments": await session.scalar(select(func.count(Payment.id)).where(Payment.status == "paid")),
+        "active_subscriptions": await session.scalar(select(func.count(Subscription.user_id)).where(Subscription.status == "active", Subscription.current_period_end > now())),
     }
 
 
@@ -727,8 +1186,194 @@ async def admin_users(_: Annotated[User, Depends(admin_actor)], session: Annotat
     result = []
     for user in rows:
         count = await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))
-        result.append({"id": user.id, "email": user.email, "is_admin": user.is_admin, "is_disabled": user.is_disabled, "sites": count, "created_at": user.created_at.isoformat()})
+        result.append({"id": user.id, "email": user.email, "is_admin": user.is_admin, "is_disabled": user.is_disabled, "sites": count, "created_at": user.created_at.isoformat(), "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)})
     return result
+
+
+@app.get("/api/admin/billing")
+async def admin_billing(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    settings = await settings_row(session)
+    plans = (await session.scalars(select(Plan).order_by(Plan.amount))).all()
+    payments = (await session.execute(select(Payment, User.email).join(User, Payment.user_id == User.id).order_by(Payment.created_at.desc()).limit(100))).all()
+    subscriptions = (await session.execute(select(Subscription, User.email).join(User, Subscription.user_id == User.id).order_by(Subscription.current_period_end.desc()).limit(100))).all()
+    return {"settings": {"trial_days": settings.trial_days, "trial_site_limit": settings.trial_site_limit, "global_site_limit": settings.global_site_limit,
+                "fedapay_environment": settings.fedapay_environment, "fedapay_public_key": settings.fedapay_public_key,
+                "fedapay_secret_configured": bool(settings.fedapay_secret_ciphertext), "webhook_configured": bool(settings.webhook_token_ciphertext),
+                "webhook_url": f"{PUBLIC_URL}/api/billing/fedapay/webhook"},
+            "plans": [plan_json(p) for p in plans],
+            "payments": [{**payment_json(p), "email": email} for p, email in payments],
+            "subscriptions": [{"email": email, "plan_id": s.plan_id, "status": s.status,
+                "site_limit": s.site_limit, "current_period_end": s.current_period_end.isoformat()} for s, email in subscriptions]}
+
+
+@app.get("/api/admin/smtp")
+async def admin_smtp(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    settings = await smtp_settings_row(session)
+    return {"enabled": settings.enabled, "ready": smtp_ready(settings), "host": settings.host,
+        "port": settings.port, "tls_mode": settings.tls_mode, "username": settings.username,
+        "sender": settings.sender, "password_configured": bool(settings.password_ciphertext)}
+
+
+@app.put("/api/admin/smtp")
+async def admin_update_smtp(data: SmtpSettingsIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    settings = await smtp_settings_row(session)
+    if data.enabled and (not data.host or not data.sender or (data.username and not (data.password or settings.password_ciphertext))):
+        raise HTTPException(422, "Hôte, expéditeur et mot de passe si authentification SMTP sont requis")
+    settings.enabled = data.enabled
+    settings.host = data.host or None
+    settings.port = data.port
+    settings.tls_mode = data.tls_mode
+    settings.username = data.username or None
+    settings.sender = str(data.sender) if data.sender else None
+    if data.password:
+        settings.password_ciphertext = encrypt_billing_secret("smtp_password", data.password)
+    session.add(AuditEvent(actor_user_id=actor.id, action="smtp_settings_updated"))
+    await session.commit()
+    return {"ready": smtp_ready(settings)}
+
+
+@app.post("/api/admin/smtp/test")
+async def admin_test_smtp(request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    settings = await smtp_settings_row(session)
+    if not smtp_ready(settings):
+        raise HTTPException(503, "SMTP non configuré")
+    try:
+        await asyncio.to_thread(send_mail, host=settings.host, port=settings.port, tls_mode=settings.tls_mode,
+            username=settings.username, password=decrypt_billing_secret("smtp_password", settings.password_ciphertext),
+            sender=settings.sender, recipient=actor.email, subject="Test SMTP Wpsass",
+            body="Si vous recevez cet e-mail, l'envoi SMTP de Wpsass fonctionne.")
+    except Exception as exc:
+        raise HTTPException(502, "Échec de l'envoi de l'e-mail de test") from exc
+    session.add(AuditEvent(actor_user_id=actor.id, action="smtp_test_sent"))
+    await session.commit()
+    return {"sent": True}
+
+
+@app.post("/api/admin/billing/payments/{payment_id}/verify")
+async def admin_verify_payment(payment_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    payment = await session.get(Payment, payment_id)
+    if not payment:
+        raise HTTPException(404, "Paiement introuvable")
+    result = await reconcile_payment(payment, session)
+    session.add(AuditEvent(actor_user_id=actor.id, action="admin_payment_verified", target_user_id=payment.user_id))
+    await session.commit()
+    return result
+
+
+@app.put("/api/admin/billing/settings")
+async def admin_billing_settings(data: BillingSettingsIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    settings = await settings_row(session)
+    if data.fedapay_environment != settings.fedapay_environment and (not data.fedapay_secret_key or not data.fedapay_public_key):
+        raise HTTPException(422, "Fournissez les deux clés de ce nouvel environnement")
+    settings.trial_days = data.trial_days
+    settings.trial_site_limit = data.trial_site_limit
+    settings.global_site_limit = data.global_site_limit
+    settings.fedapay_environment = data.fedapay_environment
+    if data.fedapay_public_key:
+        settings.fedapay_public_key = data.fedapay_public_key.strip()
+    if data.fedapay_secret_key:
+        settings.fedapay_secret_ciphertext = encrypt_billing_secret("fedapay_secret", data.fedapay_secret_key.strip())
+    session.add(AuditEvent(actor_user_id=actor.id, action="billing_settings_updated"))
+    await session.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/billing/webhook-token")
+async def admin_billing_webhook_token(request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    settings = await settings_row(session)
+    token = secrets.token_urlsafe(48)
+    settings.webhook_token_ciphertext = encrypt_billing_secret("webhook_token", token)
+    session.add(AuditEvent(actor_user_id=actor.id, action="billing_webhook_token_rotated"))
+    await session.commit()
+    return Response(content=json.dumps({"header": "X-Wpsass-Webhook-Key", "token": token}), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/admin/billing/plans", status_code=201)
+async def admin_create_plan(data: PlanIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    plan = Plan(**data.model_dump())
+    session.add(plan)
+    await session.flush()
+    session.add(AuditEvent(actor_user_id=actor.id, action="billing_plan_created"))
+    await session.commit()
+    return plan_json(plan)
+
+
+@app.put("/api/admin/billing/plans/{plan_id}")
+async def admin_update_plan(plan_id: str, data: PlanIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    plan = await session.get(Plan, plan_id)
+    if not plan:
+        raise HTTPException(404, "Offre introuvable")
+    for key, value in data.model_dump().items():
+        setattr(plan, key, value)
+    session.add(AuditEvent(actor_user_id=actor.id, action="billing_plan_updated"))
+    await session.commit()
+    return plan_json(plan)
+
+
+@app.post("/api/admin/users/{user_id}/trial")
+async def admin_extend_trial(user_id: str, data: AdminTrialIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    user = await session.get(User, user_id)
+    if not user or user.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    user.trial_ends_at = now() + timedelta(days=data.days_from_now)
+    session.add(AuditEvent(actor_user_id=actor.id, action="client_trial_updated", target_user_id=user.id))
+    await session.commit()
+    return {"trial_ends_at": user.trial_ends_at.isoformat()}
+
+
+@app.post("/api/admin/users/{user_id}/verify-email")
+async def admin_verify_user_email(user_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    user = await session.get(User, user_id)
+    if not user or user.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    user.email_verified_at = now()
+    session.add(AuditEvent(actor_user_id=actor.id, action="client_email_verified_by_admin", target_user_id=user.id))
+    await session.commit()
+    return {"email_verified": True}
+
+
+@app.post("/api/admin/users/{user_id}/subscription")
+async def admin_grant_subscription(user_id: str, data: AdminSubscriptionGrantIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    user = await session.get(User, user_id)
+    plan = await session.get(Plan, data.plan_id)
+    if not user or user.is_admin or not plan:
+        raise HTTPException(404, "Client ou offre introuvable")
+    subscription = await session.get(Subscription, user.id)
+    end = now() + timedelta(days=data.days)
+    if subscription:
+        subscription.plan_id = plan.id
+        subscription.site_limit = plan.site_limit
+        subscription.current_period_end = end
+        subscription.status = "active"
+        subscription.last_payment_id = None
+    else:
+        session.add(Subscription(user_id=user.id, plan_id=plan.id, site_limit=plan.site_limit,
+            current_period_end=end, status="active"))
+    session.add(AuditEvent(actor_user_id=actor.id, action="client_subscription_granted", target_user_id=user.id))
+    await session.commit()
+    return {"current_period_end": end.isoformat()}
+
+
+@app.post("/api/admin/users/{user_id}/subscription/cancel")
+async def admin_cancel_subscription(user_id: str, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    subscription = await session.get(Subscription, user_id)
+    if not subscription:
+        raise HTTPException(404, "Abonnement introuvable")
+    subscription.status = "canceled"
+    session.add(AuditEvent(actor_user_id=actor.id, action="client_subscription_canceled", target_user_id=user_id))
+    await session.commit()
+    return {"status": "canceled"}
 
 
 @app.get("/api/admin/sites")
