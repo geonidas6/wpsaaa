@@ -16,7 +16,7 @@ Le [dossier de conception](docs/CONCEPTION.md) fixe les décisions initiales. Le
 
 ## État du dépôt
 
-Une première plateforme est déployée sur [wpsass.it-sefako.com](https://wpsass.it-sefako.com/). Elle comprend inscription et connexion, tableau de bord, création de sites, aperçu, conversation, dictée selon le navigateur, accès propriétaire à WordPress, API, PostgreSQL, provisionneur hôte et runner Codex CLI isolé par site. Les WordPress créés disposent d'une base, de volumes, d'un réseau privé et d'une passerelle Traefik distincts. Elementor gratuit est installé automatiquement.
+Une première plateforme est déployée sur [wpsass.it-sefako.com](https://wpsass.it-sefako.com/). Elle comprend inscription et connexion, tableau de bord, création de sites, aperçu privé pendant la construction, conversation, dictée selon le navigateur, accès propriétaire à WordPress, API, PostgreSQL, provisionneur hôte et runner Codex CLI isolé par site. Les WordPress créés disposent d'une base, de volumes, d'un réseau privé et d'une passerelle Traefik distincts. Elementor gratuit est installé automatiquement.
 
 Le [journal de livraison et de reprise](docs/REPRISE_ADE.md) indique les parcours réellement vérifiés, les composants installés hors Compose, les limites actuelles et les étapes restantes. Les sauvegardes chiffrées quotidiennes sont installées, mais la restauration en production n'est pas encore automatisée ni validée. Les inscriptions ne sont pas encore vérifiées par e-mail ; le modèle commercial et le transport SMTP restent à définir. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.
 

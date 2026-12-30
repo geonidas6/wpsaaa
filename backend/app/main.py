@@ -178,6 +178,10 @@ def sso_secret(site_id: str) -> str:
     return hmac.new(PROVISIONER_TOKEN.encode(), site_id.encode(), hashlib.sha256).hexdigest()
 
 
+def preview_secret(site_id: str) -> str:
+    return hmac.new(sso_secret(site_id).encode(), b"preview", hashlib.sha256).hexdigest()
+
+
 def slugify(name: str) -> str:
     clean = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
     clean = re.sub(r"[^a-z0-9]+", "-", clean).strip("-")[:44].strip("-")
@@ -430,6 +434,18 @@ async def wp_admin_ticket(site_id: str, request: Request, user: Annotated[User, 
     payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
     signature = hmac.new(sso_secret(site.id).encode(), payload.encode(), hashlib.sha256).hexdigest()
     return {"url": f"https://{site.slug}.it-sefako.com/?wpsass_sso={payload}.{signature}"}
+
+
+@app.post("/api/sites/{site_id}/preview-ticket")
+async def site_preview_ticket(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await owned_site(site_id, user, session)
+    if site.status in {"reserved", "provisioning"}:
+        raise HTTPException(409, "L'aperçu est encore en préparation")
+    data = {"type": "preview_ticket", "site": site.id, "exp": int(now().timestamp()) + 60, "nonce": secrets.token_urlsafe(18)}
+    payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(preview_secret(site.id).encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return {"url": f"https://{site.slug}.it-sefako.com/?wpsass_preview={payload}.{signature}"}
 
 
 @app.get("/api/sites/{site_id}/messages")

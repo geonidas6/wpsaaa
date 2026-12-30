@@ -80,7 +80,7 @@ async function openStudio(id) {
   show("studioView"); updateStudio();
   try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
   eventStream = new EventSource(`/api/sites/${id}/events`);
-  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (data.kind === "site_changed" && !$("siteFrame").hidden) $("siteFrame").src = `${selectedSite.url}/?wpsass_preview=${Date.now()}`; refreshSite(); } catch {} };
+  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (data.kind === "site_changed" && !$("siteFrame").hidden) refreshPreview(); refreshSite(); } catch {} };
   pollTimer = setInterval(refreshSite, 4000);
 }
 
@@ -100,11 +100,22 @@ function updateStudio() {
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
   const ready = !["reserved", "provisioning"].includes(site.status);
   $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
-  if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision))) {
-    $("siteFrame").src = `${site.url}/?wpsass_preview=${Date.now()}`;
-    $("siteFrame").dataset.revision = String(site.revision);
+  if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision) || $("siteFrame").dataset.status !== site.status)) {
+    refreshPreview();
     $("previewLabel").textContent = site.url.replace("https://", "");
   }
+}
+
+async function refreshPreview() {
+  const site = selectedSite;
+  if (!site || $("siteFrame").hidden) return;
+  try {
+    const url = site.status === "published" ? site.url : (await api(`/api/sites/${site.id}/preview-ticket`, { method: "POST" })).url;
+    if (selectedSite?.id !== site.id) return;
+    $("siteFrame").src = `${url}${url.includes("?") ? "&" : "?"}view=${Date.now()}`;
+    $("siteFrame").dataset.revision = String(site.revision);
+    $("siteFrame").dataset.status = site.status;
+  } catch (e) { $("activityText").textContent = e.message; }
 }
 
 function renderMessages(items) {
@@ -151,7 +162,7 @@ $("messageForm").addEventListener("submit", async (event) => {
   try { await api(`/api/sites/${selectedSite.id}/messages`, { method: "POST", body: JSON.stringify({ content }) }); refreshSite(); }
   catch (e) { $("messageText").value = content; alert(e.message); }
 });
-$("refreshPreview").onclick = () => { if (selectedSite && !$("siteFrame").hidden) $("siteFrame").src = `${selectedSite.url}/?wpsass_preview=${Date.now()}`; };
+$("refreshPreview").onclick = refreshPreview;
 $("retrySite").onclick = async () => { if (!selectedSite) return; try { selectedSite = await api(`/api/sites/${selectedSite.id}/retry`, { method: "POST" }); updateStudio(); } catch (e) { alert(e.message); } };
 $("openAdmin").onclick = async (event) => {
   event.preventDefault();

@@ -63,6 +63,42 @@ def compose(site_id: str, args: list[str], *, input_text: str | None = None, tim
     return run(["docker", "compose", "--env-file", str(directory / "tenant.env"), "-p", "wpsass-site-" + site_id[:12], "-f", str(directory / "compose.yaml"), *args], cwd=directory, input_text=input_text, timeout=timeout)
 
 
+def write_gateway(site_id: str, *, private: bool) -> None:
+    guard = """
+    location = /_wpsass_auth {
+        internal;
+        proxy_pass http://wordpress/index.php?wpsass_preview_auth=1;
+        proxy_set_header Host $host;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+    location ^~ /wp-content/ {
+        auth_request /_wpsass_auth;
+        proxy_pass http://wordpress:80;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+""" if private else ""
+    config = """server {
+    listen 80;
+    server_name _;
+    client_max_body_size 32m;
+""" + guard + """    location / {
+        proxy_pass http://wordpress:80;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+    }
+}
+"""
+    (tenant_dir(site_id) / "gateway.conf").write_text(config)
+    gateway_id = compose(site_id, ["ps", "-q", "gateway"]).strip() if (tenant_dir(site_id) / "compose.yaml").exists() else ""
+    if gateway_id:
+        run(["docker", "exec", gateway_id, "nginx", "-s", "reload"])
+
+
 def create_compose(site: dict, owner_email: str) -> None:
     site_id = site["id"]
     directory = tenant_dir(site_id)
@@ -90,20 +126,8 @@ def create_compose(site: dict, owner_email: str) -> None:
         labels = run(["docker", "inspect", name, "--format", "{{json .Config.Labels}}"])
         if f"Host(`{routed_host}`)" in labels:
             raise RuntimeError("Le sous-domaine est déjà utilisé par un autre projet")
-    (directory / "gateway.conf").write_text("""server {
-    listen 80;
-    server_name _;
-    client_max_body_size 32m;
-    location / {
-        proxy_pass http://wordpress:80;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 120s;
-    }
-}
-""")
+    if not (directory / "gateway.conf").exists():
+        write_gateway(site_id, private=True)
     # This file has no secrets; values are loaded from tenant.env by Compose.
     content = f'''services:
   db:
@@ -251,11 +275,26 @@ def provision(job: dict) -> str:
     run(["docker", "exec", container_id, "mkdir", "-p", "/var/www/html/wp-content/mu-plugins"])
     run(["docker", "cp", str(Path(__file__).parent.parent / "wordpress" / "wpsass-sso.php"), container_id + ":/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
     run(["docker", "exec", container_id, "chmod", "644", "/var/www/html/wp-content/mu-plugins/wpsass-sso.php"])
+    wp(site_id, ["option", "update", "wpsass_published", "0"])
     return "WordPress et Elementor sont installés."
 
 
 def env_values_site(site_id: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in (tenant_dir(site_id) / "tenant.env").read_text().splitlines() if "=" in line)
+
+
+def preview_url(site_id: str) -> str:
+    content = (tenant_dir(site_id) / "compose.yaml").read_text()
+    match = re.search(r"\.rule=Host\(`([a-z0-9-]+\.it-sefako\.com)`\)", content)
+    if not match:
+        raise RuntimeError("Tenant hostname missing")
+    payload = base64.urlsafe_b64encode(json.dumps({
+        "type": "preview_ticket", "site": site_id,
+        "exp": int(time.time()) + 60, "nonce": secrets.token_urlsafe(18),
+    }, separators=(",", ":")).encode()).decode().rstrip("=")
+    preview_key = hmac.new(env_values_site(site_id)["SSO_SECRET"].encode(), b"preview", hashlib.sha256).hexdigest()
+    signature = hmac.new(preview_key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"https://{match.group(1)}/?wpsass_preview={payload}.{signature}"
 
 
 def redact_site(text: str, site_id: str) -> str:
@@ -283,6 +322,8 @@ class ToolHandler(socketserver.StreamRequestHandler):
                 output = wp(site_id, request.get("args", []))
             elif request.get("action") == "elementor":
                 output = elementor_page(site_id, *request.get("args", []))
+            elif request.get("action") == "preview":
+                output = preview_url(site_id)
             else:
                 raise ValueError("Unsupported action")
             if request.get("action") == "elementor" or (request.get("action") == "wp" and request.get("args", [""])[0] in {"post", "option", "plugin", "theme", "menu", "media", "eval", "eval-file"} and any(word in request.get("args", []) for word in {"create", "update", "delete", "install", "activate", "import", "eval"})):
@@ -353,6 +394,7 @@ Nom : {site['name']}. Langue : {site['language']}.
 {message}
 Utilise Elementor GRATUIT. Accès WordPress : python3 /work/site_tool.py wp <arguments WP-CLI>.
 Pour créer une page Elementor, écris un JSON dans /work contenant une clé content (tableau des éléments Elementor), puis : python3 /work/site_tool.py elementor <slug> <titre> <nom-fichier.json>.
+Pendant la création, le site public est privé. Pour vérifier le rendu navigateur, récupère une URL d'aperçu valable 60 secondes avec : python3 /work/site_tool.py preview. N'utilise pas directement l'URL publique avant la livraison.
 Pour l'accueil, utilise le slug accueil. Tu peux créer pages, réglages, médias, thèmes et plugins via ces outils ; n'utilise pas Docker.
 Produis un site complet et original, vérifie les pages et le responsive avec les moyens disponibles.
 Si une information métier réelle manque ou une fonction annoncée n'a pas été vérifiée, pose une question précise sans l'inventer et rends status=waiting_for_input.
@@ -489,7 +531,16 @@ def main() -> None:
                 elif job["kind"] == "build":
                     reply, thread_id, completion_status, source_commit = build(job)
                 elif job["kind"] == "verify":
-                    verify_public_site(job["site"]["url"])
+                    previous = wp(job["site"]["id"], ["option", "get", "wpsass_published"]).strip()
+                    wp(job["site"]["id"], ["option", "update", "wpsass_published", "1"])
+                    write_gateway(job["site"]["id"], private=False)
+                    try:
+                        verify_public_site(job["site"]["url"])
+                    except Exception:
+                        if previous != "1":
+                            wp(job["site"]["id"], ["option", "update", "wpsass_published", "0"])
+                            write_gateway(job["site"]["id"], private=True)
+                        raise
                     reply = "Certificat HTTPS et page Elementor publics vérifiés."
                     thread_id = None
                     source_commit = None

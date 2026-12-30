@@ -27,6 +27,7 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 - Provisionnement WordPress, MariaDB et Elementor gratuit ; réseaux, volumes et labels Traefik propres à chaque tenant.
 - Site de recette éditorial `carnet-des-jardins-imaginaires.it-sefako.com` : accueil et À propos Elementor, trois récits, illustrations générées pour ce site, HTTPS valide, liens et rendus 320/390/768/1440 px contrôlés. Ticket WordPress propriétaire testé ; relecture refusée.
 - Site de recette floral `atelier-test-wpsass.it-sefako.com` : pages Elementor visibles ; état `waiting_for_input` car coordonnées et formulaire réel manquent.
+- Aperçu privé du site floral : page et ressources `wp-content` publiques refusées (403) ; propriétaire admis avec ticket temporaire à usage unique et cookie d'aperçu. L'accès WordPress propriétaire reste fonctionnel.
 - Job expiré repris une seule fois après perte de lease ; vérification HTTPS séparée du passage Codex. Les sources générées par site sont commitées dans leur dépôt Git privé, et l'empreinte du dernier commit est conservée dans PostgreSQL Wpsass.
 - Deux archives de tenants et une archive PostgreSQL centrale chiffrées créées ; intégrité relue et altération volontaire rejetée. Timer quotidien avec sept versions par composant.
 
@@ -34,7 +35,7 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 
 1. Vérification des adresses e-mail, récupération de compte et transport SMTP réel ; le choix du fournisseur est attendu.
 2. Modèle commercial et contrôle des coûts IA ; aucun paiement ni abonnement Wpsass n'est inventé. La capacité de création est limitée à trois sites sur cet hôte.
-3. Aperçu privé durant la construction et préparation isolée des révisions après publication. Actuellement les changements WordPress sont visibles immédiatement sur le sous-domaine.
+3. Préparation isolée des révisions après publication. Les modifications d'un site déjà public sont actuellement visibles pendant le travail ; il faut une zone de recette et une promotion ciblée sans écraser les commandes WooCommerce.
 4. Sauvegardes hors hôte et restauration testée, notamment sans écraser des commandes WooCommerce récentes.
 5. Parcours WooCommerce de bout en bout, intégrations de paiement, e-mails, taxes et livraison selon données réelles.
 6. Téléversement des médias du client, transcription vocale indépendante du navigateur, contrôle qualité automatique complet, console opérateur, limites de stockage et supervision.

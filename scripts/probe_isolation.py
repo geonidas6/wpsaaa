@@ -30,6 +30,7 @@ checks = [
     (f"/api/sites/{site_id}/messages", "GET", None),
     (f"/api/sites/{site_id}/events", "GET", None),
     (f"/api/sites/{site_id}/wp-admin-ticket", "POST", {}),
+    (f"/api/sites/{site_id}/preview-ticket", "POST", {}),
     (f"/api/sites/{site_id}/retry", "POST", {}),
     (f"/api/sites/{site_id}/messages", "POST", {"content": "Test interdit"}),
 ]
