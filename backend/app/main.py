@@ -194,6 +194,7 @@ class Message(Base):
     site_id: Mapped[str] = mapped_column(ForeignKey("sites.id"), index=True)
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
+    context: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -314,8 +315,18 @@ class SiteIn(BaseModel):
     reference_url: str | None = Field(default=None, max_length=2048)
 
 
+class PreviewSelection(BaseModel):
+    page: str = Field(max_length=2048)
+    selector: str = Field(max_length=500)
+    elementor_id: str = Field(default="", max_length=80)
+    tag: str = Field(default="", max_length=32)
+    text: str = Field(default="", max_length=180)
+    instruction: str = Field(min_length=1, max_length=1500)
+
+
 class MessageIn(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
+    targets: list[PreviewSelection] = Field(default_factory=list, max_length=5)
 
 
 class JobResult(BaseModel):
@@ -555,6 +566,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_payment_id varchar(36)"))
         await conn.execute(sql_text("INSERT INTO smtp_settings (id, enabled, port, tls_mode) VALUES (1, false, 587, 'starttls') ON CONFLICT (id) DO NOTHING"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
+        await conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS context text NOT NULL DEFAULT '[]'"))
         await conn.execute(sql_text("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE status = 'running' AND lease_until IS NULL"))
     yield
     await engine.dispose()
@@ -1012,13 +1024,16 @@ async def site_preview_ticket(site_id: str, request: Request, user: Annotated[Us
 async def messages(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     await owned_site(site_id, user, session)
     rows = (await session.scalars(select(Message).where(Message.site_id == site_id).order_by(Message.created_at, Message.id).limit(200))).all()
-    return [{"id": x.id, "role": x.role, "content": x.content, "created_at": x.created_at.isoformat()} for x in rows]
+    return [{"id": x.id, "role": x.role, "content": x.content, "targets": json.loads(x.context or "[]"), "created_at": x.created_at.isoformat()} for x in rows]
 
 
 @app.post("/api/sites/{site_id}/messages")
 async def add_message(site_id: str, data: MessageIn, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     site = await owned_site(site_id, user, session)
+    if any(not target.page.startswith("/") or target.page.startswith("//") or not target.selector.strip()
+           or target.instruction.isspace() for target in data.targets):
+        raise HTTPException(422, "Sélection de page invalide")
     if user.verification_required and not user.email_verified_at:
         raise HTTPException(403, "Vérifiez votre adresse e-mail pour continuer")
     if not (await entitlement(user, session))["active"]:
@@ -1027,7 +1042,8 @@ async def add_message(site_id: str, data: MessageIn, request: Request, user: Ann
     queued = await session.scalar(select(func.count(Job.id)).where(Job.site_id == site.id, Job.kind == "build", Job.status == "pending"))
     if queued >= 10:
         raise HTTPException(429, "Trop de demandes en attente pour ce site")
-    msg = Message(site_id=site.id, role="user", content=data.content.strip())
+    msg = Message(site_id=site.id, role="user", content=data.content.strip(),
+                  context=json.dumps([target.model_dump() for target in data.targets], ensure_ascii=False))
     session.add(msg)
     session.add(Job(site_id=site.id, kind="build", payload=json.dumps({"message_id": msg.id})))
     session.add(Event(site_id=site.id, kind="message", text="Demande reçue"))
@@ -1272,6 +1288,7 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
         if payload.get("message_id"):
             message = await session.get(Message, payload["message_id"])
             payload["message"] = message.content if message and message.site_id == site.id else ""
+            payload["message_targets"] = json.loads(message.context or "[]") if message and message.site_id == site.id else []
         return {"id": row.id, "kind": row.kind, "site": site_json(site), "owner_email": owner.email, "reference_url": site.reference_url, "payload": payload, "thread_id": site.codex_thread_id}
 
 

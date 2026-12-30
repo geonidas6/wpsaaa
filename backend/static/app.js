@@ -2,6 +2,10 @@ const $ = (id) => document.getElementById(id);
 const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "siteManageView", "billingView", "adminView"];
 let account = null;
 let selectedSite = null;
+let selections = [];
+let selectingElement = false;
+let selectionBridgeReady = false;
+let selectionBridgeToken = crypto.randomUUID();
 let sites = [];
 let eventStream = null;
 let pollTimer = null;
@@ -32,7 +36,7 @@ function show(page) {
   $("adminNav").hidden = !account?.is_admin;
   $("impersonationBar").hidden = !account?.impersonating;
   $("impersonationText").textContent = account?.impersonating ? `Vous voyez le compte ${account.email} en tant que ${account.actor_email}. Toutes les actions sont tracées.` : "";
-  if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); setAssistantOpen(false); }
+  if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); selectingElement = false; setAssistantOpen(false); }
   if (page !== "siteManageView") { clearInterval(manageTimer); manageTimer = null; }
   window.scrollTo({ top: 0 });
 }
@@ -263,6 +267,7 @@ $("studioBackup").onclick = () => requestBackup(selectedSite, $("studioBackup"))
 
 async function openStudio(id) {
   try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  selections = []; selectingElement = false; selectionBridgeReady = false; selectionBridgeToken = crypto.randomUUID(); renderSelections(); updateSelectionButton();
   setAssistantOpen(false);
   show("studioView"); updateStudio();
   try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
@@ -292,6 +297,7 @@ function updateStudio() {
   $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Assistant · réponse attendue" : "Assistant";
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
   const ready = !["reserved", "provisioning", "stopped", "stopping", "starting", "restoring", "deleting_site"].includes(site.status);
+  updateSelectionButton();
   $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
   if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision) || $("siteFrame").dataset.status !== site.status)) {
     refreshPreview();
@@ -316,10 +322,64 @@ async function refreshPreview() {
     const url = site.status === "published" ? site.url : (await api(`/api/sites/${site.id}/preview-ticket`, { method: "POST" })).url;
     if (selectedSite?.id !== site.id) return;
     $("siteFrame").src = `${url}${url.includes("?") ? "&" : "?"}view=${Date.now()}`;
+    selectionBridgeReady = false; updateSelectionButton();
     $("siteFrame").dataset.revision = String(site.revision);
     $("siteFrame").dataset.status = site.status;
   } catch (e) { $("activityText").textContent = e.message; }
 }
+
+function sendSelectionBridge(type, extra = {}) {
+  if (!selectedSite || !$("siteFrame").contentWindow) return;
+  $("siteFrame").contentWindow.postMessage({ type, token: selectionBridgeToken, ...extra }, selectedSite.url);
+}
+function updateSelectionButton() {
+  const button = $("selectElement");
+  button.disabled = !selectionBridgeReady || selections.length >= 5 || $("siteFrame").hidden;
+  button.setAttribute("aria-pressed", String(selectingElement));
+  button.textContent = selectingElement ? "× Annuler" : "◈ Sélectionner";
+  $("selectionNotice").hidden = !selectingElement;
+}
+function setSelecting(enabled) {
+  selectingElement = Boolean(enabled) && selectionBridgeReady && selections.length < 5;
+  if (selectingElement) setAssistantOpen(false);
+  sendSelectionBridge("wpsass:select", { enabled: selectingElement });
+  updateSelectionButton();
+}
+function renderSelections() {
+  const panel = $("selectionDrafts"); panel.replaceChildren(); panel.hidden = !selections.length;
+  if (!selections.length) { $("messageText").placeholder = "Une idée, une couleur, une page à ajouter…"; return; }
+  const heading = document.createElement("div"); heading.className = "selection-heading";
+  const title = document.createElement("strong"); title.textContent = `Éléments à modifier · ${selections.length}/5`;
+  const add = document.createElement("button"); add.type = "button"; add.textContent = "+ Ajouter"; add.disabled = selections.length >= 5 || !selectionBridgeReady; add.onclick = () => setSelecting(true);
+  heading.append(title, add); panel.append(heading);
+  selections.forEach((item, index) => {
+    const card = document.createElement("div"); card.className = "selection-card";
+    const line = document.createElement("div"); line.className = "selection-card-title";
+    const label = document.createElement("strong"); label.textContent = `${index + 1}. ${item.tag || "Élément"} · ${item.page}`;
+    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Retirer"; remove.onclick = () => { selections.splice(index, 1); renderSelections(); sendSelectionBridge("wpsass:markers", { targets: selections }); updateSelectionButton(); };
+    line.append(label, remove);
+    const excerpt = document.createElement("small"); excerpt.textContent = item.text || "Zone visuelle sélectionnée";
+    const input = document.createElement("textarea"); input.rows = 2; input.maxLength = 1500; input.placeholder = "Que faut-il changer ici ?"; input.setAttribute("aria-label", `Modification de l’élément ${index + 1}`); input.value = item.instruction || ""; input.oninput = () => { item.instruction = input.value; };
+    card.append(line, excerpt, input); panel.append(card);
+  });
+  $("messageText").placeholder = "Consigne générale facultative pour ces éléments…";
+}
+$("selectElement").onclick = () => setSelecting(!selectingElement);
+$("siteFrame").addEventListener("load", () => { selectionBridgeReady = false; updateSelectionButton(); sendSelectionBridge("wpsass:ping"); });
+window.addEventListener("message", (event) => {
+  if (!selectedSite || event.origin !== selectedSite.url || event.source !== $("siteFrame").contentWindow || event.data?.token !== selectionBridgeToken) return;
+  if (event.data.type === "wpsass:ready") {
+    selectionBridgeReady = true; updateSelectionButton(); sendSelectionBridge("wpsass:markers", { targets: selections });
+    if (selectingElement) sendSelectionBridge("wpsass:select", { enabled: true });
+  } else if (event.data.type === "wpsass:cancel") setSelecting(false);
+  else if (event.data.type === "wpsass:target" && selectingElement) {
+    const target = event.data.target;
+    if (!target || typeof target.page !== "string" || !target.page.startsWith("/") || target.page.startsWith("//") || typeof target.selector !== "string" || !target.selector || target.selector.length > 500) return;
+    selections.push({ page: target.page.slice(0, 2048), selector: target.selector, elementor_id: String(target.elementor_id || "").slice(0, 80), tag: String(target.tag || "").slice(0, 32), text: String(target.text || "").slice(0, 180), instruction: "" });
+    setSelecting(false); renderSelections(); sendSelectionBridge("wpsass:markers", { targets: selections }); setAssistantOpen(true);
+    $("selectionDrafts").querySelector(".selection-card:last-child textarea")?.focus();
+  }
+});
 
 function renderMessages(items) {
   const box = $("chatMessages");
@@ -327,7 +387,14 @@ function renderMessages(items) {
   const last = items.at(-1)?.id || "";
   if (current === last) return;
   box.replaceChildren();
-  for (const msg of items) { const row = document.createElement("div"); row.className = `chat-message ${msg.role === "user" ? "user" : "assistant"}`; row.textContent = msg.content; box.append(row); }
+  for (const msg of items) {
+    const row = document.createElement("div"); row.className = `chat-message ${msg.role === "user" ? "user" : "assistant"}`; row.textContent = msg.content;
+    for (const target of msg.targets || []) {
+      const detail = document.createElement("div"); detail.className = "sent-selection";
+      detail.textContent = `◈ ${target.page} · ${target.instruction}`; row.append(detail);
+    }
+    box.append(row);
+  }
   if (!items.length) { const row = document.createElement("div"); row.className = "chat-message assistant"; row.textContent = "Bonjour ! Je prépare votre site. Dites-moi à tout moment ce que vous aimeriez changer."; box.append(row); }
   box.dataset.last = last; box.scrollTop = box.scrollHeight;
 }
@@ -375,10 +442,15 @@ $("createForm").addEventListener("submit", async (event) => {
   } catch (e) { error("createError", e.message); } finally { $("createSubmit").disabled = false; }
 });
 $("messageForm").addEventListener("submit", async (event) => {
-  event.preventDefault(); if (!selectedSite || !$("messageText").value.trim()) return;
-  const content = $("messageText").value.trim(); $("messageText").value = "";
-  try { await api(`/api/sites/${selectedSite.id}/messages`, { method: "POST", body: JSON.stringify({ content }) }); refreshSite(); }
-  catch (e) { $("messageText").value = content; alert(e.message); }
+  event.preventDefault(); if (!selectedSite || (!$("messageText").value.trim() && !selections.length)) return;
+  const missingInstruction = selections.findIndex((item) => !item.instruction.trim());
+  if (missingInstruction !== -1) { $("selectionDrafts").querySelectorAll(".selection-card textarea")[missingInstruction]?.focus(); alert("Décrivez le changement souhaité pour chaque élément sélectionné."); return; }
+  const content = $("messageText").value.trim() || "Modifie les éléments sélectionnés selon mes annotations.";
+  const targets = selections.map((item) => ({ ...item, instruction: item.instruction.trim() }));
+  try {
+    await api(`/api/sites/${selectedSite.id}/messages`, { method: "POST", body: JSON.stringify({ content, targets }) });
+    $("messageText").value = ""; selections = []; renderSelections(); sendSelectionBridge("wpsass:markers", { targets: [] }); updateSelectionButton(); refreshSite();
+  } catch (e) { alert(e.message); }
 });
 $("refreshPreview").onclick = refreshPreview;
 $("retrySite").onclick = async () => { if (!selectedSite) return; try { selectedSite = await api(`/api/sites/${selectedSite.id}/retry`, { method: "POST" }); updateStudio(); } catch (e) { alert(e.message); } };
