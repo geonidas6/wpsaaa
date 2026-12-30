@@ -413,6 +413,7 @@ Pendant la création, le site public est privé. Pour vérifier le rendu navigat
 Pour l'accueil, utilise le slug accueil. Tu peux créer pages, réglages, médias, thèmes et plugins via ces outils ; n'utilise pas Docker.
 Produis un site complet et original, vérifie les pages et le responsive avec les moyens disponibles.
 Si une information métier réelle manque ou une fonction annoncée n'a pas été vérifiée, pose une question précise sans l'inventer et rends status=waiting_for_input.
+Pour l'envoi d'e-mails, demande au client ses paramètres SMTP non secrets si nécessaire. Ne demande jamais de mot de passe ou clé dans la conversation ; indique que la saisie des secrets se fait dans l'administration WordPress tant que le parcours sécurisé Wpsass n'est pas disponible. S'il ne fournit pas ces paramètres, continue toutes les parties indépendantes du site et indique clairement que l'envoi d'e-mails reste non configuré et non vérifié. Ne crée aucune fausse configuration SMTP.
 Référence visuelle facultative, pour inspiration seulement : {job.get('reference_url') or 'aucune'}.
 Le travail doit être réellement enregistré dans WordPress avant d'annoncer qu'il est terminé.
 Termine par l'objet JSON demandé : status, summary, questions et checks. Ne marque done que si toutes les fonctions promises sont réellement opérationnelles et vérifiées.'''
