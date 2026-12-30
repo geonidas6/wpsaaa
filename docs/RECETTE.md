@@ -26,7 +26,8 @@ La recette porte sur la plateforme et sur de vrais sites WordPress isolés. Les 
 | Boutique | Produits, panier, commande, e-mails, devise, taxes/livraison renseignées ; paiement testé ou explicitement en attente de clés réelles. |
 | Accès propriétaire WordPress | Ticket unique court, compte du bon site, refus d'un utilisateur d'un autre site, révocation. |
 | Modification après livraison | Version publique stable pendant le travail ; demande appliquée, vérification du vrai site servi ; commandes WooCommerce conservées. |
-| Sauvegarde/restauration | Restauration démontrée sur installation isolée, sans toucher à un autre site ni effacer des commandes récentes par erreur. |
+| Sauvegarde/restauration | Création refusée pendant une modification IA ; archive chiffrée listée avec historique et rétention administrable ; restauration démontrée sur installation isolée, sans toucher à un autre site ni effacer des commandes récentes par erreur. |
+| Suppression | Archive supprimée seule ; suppression d'un site jetable avec confirmation, volumes et archives retirés, site absent des listes et des accès propriétaire. |
 
 ## Revue de qualité
 

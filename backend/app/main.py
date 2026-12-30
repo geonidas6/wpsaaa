@@ -24,7 +24,7 @@ from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Re
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, select, func, text as sql_text
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, select, func, text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from .mailer import send_mail
@@ -93,6 +93,7 @@ class BillingSettings(Base):
     trial_days: Mapped[int] = mapped_column(Integer, default=7)
     trial_site_limit: Mapped[int] = mapped_column(Integer, default=3)
     global_site_limit: Mapped[int] = mapped_column(Integer, default=3)
+    max_backups_per_site: Mapped[int] = mapped_column(Integer, default=7)
     fedapay_environment: Mapped[str] = mapped_column(String(16), default="sandbox")
     fedapay_public_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     fedapay_secret_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -219,6 +220,17 @@ class Job(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class BackupRecord(Base):
+    __tablename__ = "site_backups"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(160), unique=True)
+    source: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="available")
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class SignupIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=256)
@@ -259,9 +271,18 @@ class BillingSettingsIn(BaseModel):
     trial_days: int = Field(ge=1, le=90)
     trial_site_limit: int = Field(ge=1, le=100)
     global_site_limit: int = Field(ge=1, le=1000)
+    max_backups_per_site: int = Field(ge=1, le=100)
     fedapay_environment: str = Field(pattern="^(sandbox|live)$")
     fedapay_public_key: str | None = Field(default=None, max_length=200)
     fedapay_secret_key: str | None = Field(default=None, max_length=300)
+
+
+class BackupRegisterIn(BaseModel):
+    site_id: str
+    filename: str = Field(max_length=160)
+    source: str = Field(pattern="^(manual|scheduled|safety|imported)$")
+    size_bytes: int = Field(ge=1)
+    preserve_existing: bool = False
 
 
 class PlanIn(BaseModel):
@@ -373,7 +394,7 @@ def plan_json(plan: Plan) -> dict:
 async def settings_row(session: AsyncSession) -> BillingSettings:
     row = await session.get(BillingSettings, 1)
     if not row:
-        row = BillingSettings(id=1, trial_days=7, trial_site_limit=3, global_site_limit=MAX_TOTAL_SITES, fedapay_environment="sandbox")
+        row = BillingSettings(id=1, trial_days=7, trial_site_limit=3, global_site_limit=MAX_TOTAL_SITES, max_backups_per_site=7, fedapay_environment="sandbox")
         session.add(row)
         await session.flush()
     return row
@@ -468,6 +489,11 @@ def payment_json(payment: Payment) -> dict:
             "paid_at": payment.paid_at.isoformat() if payment.paid_at else None}
 
 
+def backup_json(item: BackupRecord) -> dict:
+    return {"id": item.id, "source": item.source, "status": item.status,
+            "size_bytes": item.size_bytes, "created_at": item.created_at.isoformat()}
+
+
 def slugify(name: str) -> str:
     clean = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
     clean = re.sub(r"[^a-z0-9]+", "-", clean).strip("-")[:44].strip("-")
@@ -524,7 +550,8 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at timestamptz"))
         await conn.execute(sql_text("UPDATE users SET trial_ends_at = now() + interval '7 days' WHERE trial_ends_at IS NULL AND is_admin = false"))
         await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS global_site_limit integer NOT NULL DEFAULT 3"))
-        await conn.execute(sql_text("INSERT INTO billing_settings (id, trial_days, trial_site_limit, global_site_limit, fedapay_environment) VALUES (1, 7, 3, :limit, 'sandbox') ON CONFLICT (id) DO NOTHING"), {"limit": MAX_TOTAL_SITES})
+        await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS max_backups_per_site integer NOT NULL DEFAULT 7"))
+        await conn.execute(sql_text("INSERT INTO billing_settings (id, trial_days, trial_site_limit, global_site_limit, max_backups_per_site, fedapay_environment) VALUES (1, 7, 3, :limit, 7, 'sandbox') ON CONFLICT (id) DO NOTHING"), {"limit": MAX_TOTAL_SITES})
         await conn.execute(sql_text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_payment_id varchar(36)"))
         await conn.execute(sql_text("INSERT INTO smtp_settings (id, enabled, port, tls_mode) VALUES (1, false, 587, 'starttls') ON CONFLICT (id) DO NOTHING"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
@@ -586,7 +613,7 @@ async def admin_actor(identity: Annotated[tuple[User, User, LoginSession], Depen
 
 
 async def owned_site(site_id: str, user: User, session: AsyncSession) -> Site:
-    site = await session.scalar(select(Site).where(Site.id == site_id, Site.user_id == user.id))
+    site = await session.scalar(select(Site).where(Site.id == site_id, Site.user_id == user.id, Site.status != "deleted"))
     if not site:
         raise HTTPException(404, "Site introuvable")
     return site
@@ -880,7 +907,7 @@ async def fedapay_webhook(request: Request, session: Annotated[AsyncSession, Dep
 
 @app.get("/api/sites")
 async def list_sites(user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
-    rows = (await session.scalars(select(Site).where(Site.user_id == user.id).order_by(Site.created_at.desc()))).all()
+    rows = (await session.scalars(select(Site).where(Site.user_id == user.id, Site.status != "deleted").order_by(Site.created_at.desc()))).all()
     return [site_json(x) for x in rows]
 
 
@@ -900,9 +927,9 @@ async def create_site(data: SiteIn, request: Request, user: Annotated[User, Depe
         raise HTTPException(403, "Vérifiez votre adresse e-mail avant de créer un site")
     if not access["active"]:
         raise HTTPException(402, "Votre essai est terminé. Choisissez un abonnement pour créer un site")
-    if (await session.scalar(select(func.count(Site.id)))) >= (await settings_row(session)).global_site_limit:
+    if (await session.scalar(select(func.count(Site.id)).where(Site.status != "deleted"))) >= (await settings_row(session)).global_site_limit:
         raise HTTPException(503, "La capacité de création est momentanément atteinte")
-    if (await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))) >= access["site_limit"]:
+    if (await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id, Site.status != "deleted"))) >= access["site_limit"]:
         raise HTTPException(429, "Limite de sites de votre offre atteinte")
     base = slugify(data.name)
     reserved = {"wpsass", "ade", "www", "api", "admin", "preview", "mail", "ftp"}
@@ -937,7 +964,7 @@ async def retry_site(site_id: str, request: Request, user: Annotated[User, Depen
     if latest.kind in {"stop", "start"}:
         raise HTTPException(409, "Cette opération nécessite l'administration")
     latest.status = "pending"
-    site.status = "reserved" if latest.kind == "provision" else "building"
+    site.status = "failed" if latest.kind in {"backup", "restore", "delete_backup", "delete_site"} else "reserved" if latest.kind == "provision" else "building"
     site.last_error = None
     session.add(Event(site_id=site.id, kind="stage", text="Reprise du travail"))
     await session.commit()
@@ -948,7 +975,7 @@ async def retry_site(site_id: str, request: Request, user: Annotated[User, Depen
 async def wp_admin_ticket(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     site = await owned_site(site_id, user, session)
-    if site.status in {"reserved", "provisioning", "stopped", "stopping", "starting"}:
+    if site.status in {"reserved", "provisioning", "stopped", "stopping", "starting", "restoring", "deleting_site"}:
         raise HTTPException(409, "WordPress n'est pas disponible pour le moment")
     data = {"site": site.id, "exp": int(now().timestamp()) + 60, "nonce": secrets.token_urlsafe(18)}
     payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -973,7 +1000,7 @@ async def reveal_site_credentials(site_id: str, request: Request, identity: Anno
 async def site_preview_ticket(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     site = await owned_site(site_id, user, session)
-    if site.status in {"reserved", "provisioning"}:
+    if site.status in {"reserved", "provisioning", "restoring", "deleting_site"}:
         raise HTTPException(409, "L'aperçu est encore en préparation")
     data = {"type": "preview_ticket", "site": site.id, "exp": int(now().timestamp()) + 60, "nonce": secrets.token_urlsafe(18)}
     payload = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -1008,6 +1035,97 @@ async def add_message(site_id: str, data: MessageIn, request: Request, user: Ann
     return {"id": msg.id, "status": "queued"}
 
 
+async def require_idle_site(site: Site, session: AsyncSession) -> None:
+    if site.status not in {"published", "waiting_for_input", "failed"}:
+        raise HTTPException(409, "Attendez la fin du travail en cours sur ce site")
+    active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
+    if active:
+        raise HTTPException(409, "Une opération est déjà en cours sur ce site")
+
+
+@app.delete("/api/sites/{site_id}", status_code=202)
+async def delete_site(site_id: str, data: dict, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, user, _ = identity
+    site = await owned_site(site_id, user, session)
+    if data.get("confirm_name") != site.name:
+        raise HTTPException(422, "Saisissez exactement le nom du site pour confirmer sa suppression")
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+    await session.refresh(site)
+    if site.status not in {"published", "waiting_for_input", "failed", "stopped"}:
+        raise HTTPException(409, "Attendez la fin du travail en cours sur ce site")
+    active = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.status.in_(["pending", "running"])))
+    if active:
+        raise HTTPException(409, "Une opération est déjà en cours sur ce site")
+    session.add(Job(site_id=site.id, kind="delete_site"))
+    session.add(AuditEvent(actor_user_id=actor.id, action="site_deletion_requested", target_user_id=user.id, target_site_id=site.id))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.get("/api/sites/{site_id}/backups")
+async def list_site_backups(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    await owned_site(site_id, user, session)
+    rows = (await session.scalars(select(BackupRecord).where(BackupRecord.site_id == site_id, BackupRecord.status == "available").order_by(BackupRecord.created_at.desc()).limit(100))).all()
+    active = await session.scalar(select(Job).where(Job.site_id == site_id, Job.kind.in_(["backup", "restore", "delete_backup", "delete_site"]), Job.status.in_(["pending", "running"])).order_by(Job.created_at.desc()).limit(1))
+    return {"backups": [backup_json(row) for row in rows], "active_operation": {"kind": active.kind, "status": active.status} if active else None}
+
+
+@app.post("/api/sites/{site_id}/backups", status_code=202)
+async def create_site_backup(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await owned_site(site_id, user, session)
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+    await session.refresh(site)
+    await require_idle_site(site, session)
+    session.add(Job(site_id=site.id, kind="backup", payload=json.dumps({"source": "manual"})))
+    session.add(Event(site_id=site.id, kind="stage", text="Sauvegarde demandée"))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.post("/api/sites/{site_id}/backups/{backup_id}/restore", status_code=202)
+async def restore_site_backup(site_id: str, backup_id: str, data: dict, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await owned_site(site_id, user, session)
+    if data.get("confirm_name") != site.name:
+        raise HTTPException(422, "Saisissez exactement le nom du site pour confirmer la restauration")
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+    await session.refresh(site)
+    await require_idle_site(site, session)
+    backup = await session.scalar(select(BackupRecord).where(BackupRecord.id == backup_id, BackupRecord.site_id == site.id, BackupRecord.status == "available"))
+    if not backup:
+        raise HTTPException(404, "Sauvegarde introuvable")
+    session.add(Job(site_id=site.id, kind="restore", payload=json.dumps({"backup_id": backup.id})))
+    session.add(Event(site_id=site.id, kind="stage", text="Restauration demandée"))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.delete("/api/sites/{site_id}/backups/{backup_id}", status_code=202)
+async def delete_site_backup(site_id: str, backup_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    site = await owned_site(site_id, user, session)
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+    await session.refresh(site)
+    await require_idle_site(site, session)
+    backup = await session.scalar(select(BackupRecord).where(BackupRecord.id == backup_id, BackupRecord.site_id == site.id, BackupRecord.status == "available"))
+    if not backup:
+        raise HTTPException(404, "Sauvegarde introuvable")
+    backup.status = "deleting"
+    session.add(Job(site_id=site.id, kind="delete_backup", payload=json.dumps({"backup_id": backup.id})))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.get("/api/sites/{site_id}/history")
+async def site_history(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    await owned_site(site_id, user, session)
+    rows = (await session.scalars(select(Job).where(Job.site_id == site_id).order_by(Job.created_at.desc()).limit(100))).all()
+    return [{"kind": row.kind, "status": row.status, "created_at": row.created_at.isoformat(),
+             "finished_at": row.finished_at.isoformat() if row.finished_at else None} for row in rows]
+
+
 @app.get("/api/sites/{site_id}/events")
 async def events(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)], last_event_id: int = 0, last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID")):
     await owned_site(site_id, user, session)
@@ -1036,6 +1154,62 @@ async def events(site_id: str, request: Request, user: Annotated[User, Depends(c
 def provisioner_auth(x_provisioner_token: str | None = Header(default=None)):
     if not x_provisioner_token or not hmac.compare_digest(x_provisioner_token, PROVISIONER_TOKEN):
         raise HTTPException(403, "Accès refusé")
+
+
+@app.post("/internal/backups/policy")
+async def internal_backup_policy(_: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    return {"max_backups_per_site": (await settings_row(session)).max_backups_per_site}
+
+
+@app.post("/internal/sites/{site_id}/backup-eligibility")
+async def internal_backup_eligibility(site_id: str, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    site = await session.get(Site, site_id)
+    if not site:
+        return {"allowed": False}
+    try:
+        await require_idle_site(site, session)
+        return {"allowed": True}
+    except HTTPException:
+        return {"allowed": False}
+
+
+@app.post("/internal/sites/{site_id}/schedule-backup")
+async def internal_schedule_backup(site_id: str, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site_id})
+    site = await session.get(Site, site_id)
+    if not site:
+        return {"queued": False}
+    try:
+        await require_idle_site(site, session)
+    except HTTPException:
+        return {"queued": False}
+    session.add(Job(site_id=site.id, kind="backup", payload=json.dumps({"source": "scheduled"})))
+    await session.commit()
+    return {"queued": True}
+
+
+@app.post("/internal/backups/register")
+async def internal_register_backup(data: BackupRegisterIn, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    site = await session.get(Site, data.site_id)
+    if not site or not re.fullmatch(rf"{re.escape(data.site_id)}-\d{{8}}T\d{{6}}Z(?:-[0-9a-f]{{8}})?\.wps1", data.filename):
+        raise HTTPException(422, "Archive de site invalide")
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+    row = await session.scalar(select(BackupRecord).where(BackupRecord.filename == data.filename))
+    if not row:
+        stamp = data.filename[len(data.site_id) + 1:len(data.site_id) + 17]
+        created = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        row = BackupRecord(site_id=site.id, filename=data.filename, source=data.source,
+            size_bytes=data.size_bytes, created_at=created)
+        session.add(row)
+        await session.flush()
+    settings = await settings_row(session)
+    rows = (await session.scalars(select(BackupRecord).where(BackupRecord.site_id == site.id,
+        BackupRecord.status == "available").order_by(BackupRecord.created_at.desc(), BackupRecord.filename.desc()))).all()
+    prune = [] if data.preserve_existing else rows[settings.max_backups_per_site:]
+    for old in prune:
+        old.status = "deleted"
+    await session.commit()
+    return {"id": row.id, "prune": [old.filename for old in prune]}
 
 
 @app.post("/internal/sites/{site_id}/admin-credentials")
@@ -1073,6 +1247,12 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
             site.status = "provisioning"
         elif row.kind == "verify":
             site.status = "reviewing"
+        elif row.kind in {"backup", "restore", "delete_backup"}:
+            if row.attempts == 1:
+                site.resume_status = site.status
+            site.status = {"backup": "backing_up", "restore": "restoring", "delete_backup": "deleting_backup"}[row.kind]
+        elif row.kind == "delete_site":
+            site.status = "deleting_site"
         elif row.kind == "stop":
             site.status = "stopping"
         elif row.kind == "start":
@@ -1080,10 +1260,15 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
         else:
             site.status = "updating" if site.revision else "building"
         site.updated_at = now()
-        stage = {"provision": "Préparation de WordPress", "verify": "Vérification du site public", "stop": "Arrêt du site", "start": "Démarrage du site"}.get(row.kind, "Modification en cours")
+        stage = {"provision": "Préparation de WordPress", "verify": "Vérification du site public", "stop": "Arrêt du site", "start": "Démarrage du site", "backup": "Sauvegarde en cours", "restore": "Restauration en cours", "delete_backup": "Suppression de la sauvegarde", "delete_site": "Suppression du site"}.get(row.kind, "Modification en cours")
         session.add(Event(site_id=site.id, kind="stage", text=stage))
         owner = await session.get(User, site.user_id)
         payload = json.loads(row.payload)
+        if payload.get("backup_id"):
+            backup = await session.get(BackupRecord, payload["backup_id"])
+            if not backup or backup.site_id != site.id:
+                raise HTTPException(409, "Sauvegarde absente")
+            payload["backup_filename"] = backup.filename
         if payload.get("message_id"):
             message = await session.get(Message, payload["message_id"])
             payload["message"] = message.content if message and message.site_id == site.id else ""
@@ -1117,6 +1302,16 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
         site.status, default_stage = "building", "WordPress prêt"
     elif built:
         site.status, default_stage = "reviewing", "Vérification HTTPS"
+    elif row.kind in {"backup", "delete_backup"}:
+        site.status = site.resume_status or "published"
+        default_stage = "Sauvegarde terminée" if row.kind == "backup" and data.status == "done" else "Sauvegarde supprimée" if data.status == "done" else "Opération de sauvegarde échouée"
+    elif row.kind == "restore" and data.status == "done":
+        site.status, default_stage = site.resume_status or "published", "Site restauré"
+        site.revision += 1
+        site.source_commit = None
+        site.codex_thread_id = None
+    elif row.kind == "delete_site" and data.status == "done":
+        site.status, default_stage = "deleted", "Site supprimé"
     elif data.status != "done":
         site.status, default_stage = data.status, "Intervention nécessaire"
     elif row.kind == "stop":
@@ -1140,9 +1335,29 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
         session.add(Job(site_id=site.id, kind="build", payload="{}"))
     if built:
         session.add(Job(site_id=site.id, kind="verify", payload="{}"))
-    if data.reply:
+    if data.reply and row.kind != "delete_site":
         session.add(Message(site_id=site.id, role="assistant", content=data.reply[:12000]))
-    session.add(Event(site_id=site.id, kind="stage", text=site.current_stage))
+    if row.kind == "delete_backup" and data.status == "done":
+        item = await session.get(BackupRecord, json.loads(row.payload)["backup_id"])
+        if item:
+            item.status = "deleted"
+    if row.kind == "delete_backup" and data.status == "failed":
+        item = await session.get(BackupRecord, json.loads(row.payload)["backup_id"])
+        if item:
+            item.status = "available"
+    if row.kind == "delete_site" and data.status == "done":
+        site.name = "Site supprimé"
+        site.description = ""
+        site.reference_url = None
+        site.admin_credentials_ciphertext = None
+        site.codex_thread_id = None
+        site.source_commit = None
+        await session.execute(delete(BackupRecord).where(BackupRecord.site_id == site.id))
+        await session.execute(delete(Message).where(Message.site_id == site.id))
+        await session.execute(delete(Event).where(Event.site_id == site.id))
+        await session.execute(delete(Job).where(Job.site_id == site.id, Job.id != row.id))
+    if row.kind != "delete_site" or data.status != "done":
+        session.add(Event(site_id=site.id, kind="stage", text=site.current_stage))
     await session.commit()
     return {"ok": True}
 
@@ -1196,7 +1411,7 @@ async def admin_billing(_: Annotated[User, Depends(admin_actor)], session: Annot
     plans = (await session.scalars(select(Plan).order_by(Plan.amount))).all()
     payments = (await session.execute(select(Payment, User.email).join(User, Payment.user_id == User.id).order_by(Payment.created_at.desc()).limit(100))).all()
     subscriptions = (await session.execute(select(Subscription, User.email).join(User, Subscription.user_id == User.id).order_by(Subscription.current_period_end.desc()).limit(100))).all()
-    return {"settings": {"trial_days": settings.trial_days, "trial_site_limit": settings.trial_site_limit, "global_site_limit": settings.global_site_limit,
+    return {"settings": {"trial_days": settings.trial_days, "trial_site_limit": settings.trial_site_limit, "global_site_limit": settings.global_site_limit, "max_backups_per_site": settings.max_backups_per_site,
                 "fedapay_environment": settings.fedapay_environment, "fedapay_public_key": settings.fedapay_public_key,
                 "fedapay_secret_configured": bool(settings.fedapay_secret_ciphertext), "webhook_configured": bool(settings.webhook_token_ciphertext),
                 "webhook_url": f"{PUBLIC_URL}/api/billing/fedapay/webhook"},
@@ -1272,6 +1487,7 @@ async def admin_billing_settings(data: BillingSettingsIn, request: Request, acto
     settings.trial_days = data.trial_days
     settings.trial_site_limit = data.trial_site_limit
     settings.global_site_limit = data.global_site_limit
+    settings.max_backups_per_site = data.max_backups_per_site
     settings.fedapay_environment = data.fedapay_environment
     if data.fedapay_public_key:
         settings.fedapay_public_key = data.fedapay_public_key.strip()
@@ -1453,7 +1669,7 @@ async def admin_retry_site(site_id: str, request: Request, actor: Annotated[User
     if not latest or latest.status != "failed":
         raise HTTPException(409, "Aucune tâche échouée à reprendre")
     latest.status = "pending"
-    site.status = {"verify": "reviewing", "provision": "provisioning", "stop": "stopping", "start": "starting"}.get(latest.kind, "building")
+    site.status = {"verify": "reviewing", "provision": "provisioning", "stop": "stopping", "start": "starting", "backup": "failed", "restore": "failed", "delete_backup": "failed", "delete_site": "failed"}.get(latest.kind, "building")
     site.last_error = None
     session.add(AuditEvent(actor_user_id=actor.id, action="admin_retry_site", target_site_id=site.id, target_user_id=site.user_id))
     session.add(Event(site_id=site.id, kind="stage", text="Reprise par l'administration"))

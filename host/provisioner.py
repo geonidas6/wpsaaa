@@ -581,6 +581,54 @@ def main() -> None:
                     reply = "Les conteneurs du site sont redémarrés et WordPress répond."
                     thread_id = None
                     source_commit = None
+                elif job["kind"] == "backup":
+                    from backup import backup, register_backup
+                    path = backup(job["site"]["id"])
+                    register_backup(job["site"]["id"], path, job["payload"].get("source", "manual"))
+                    reply = "Sauvegarde chiffrée créée et vérifiée."
+                    thread_id = None
+                    source_commit = None
+                elif job["kind"] == "restore":
+                    from backup import backup, ensure_restorable, register_backup, restore
+                    site_id = job["site"]["id"]
+                    ensure_restorable(site_id)
+                    safety = backup(site_id)
+                    try:
+                        restore(site_id, job["payload"]["backup_filename"])
+                        if job["site"].get("resume_status") == "published":
+                            verify_public_site(job["site"]["url"])
+                    except Exception:
+                        register_backup(site_id, safety, "safety", preserve_existing=True)
+                        raise
+                    else:
+                        register_backup(site_id, safety, "safety")
+                    reply = "Site restauré depuis la sauvegarde choisie. Une sauvegarde de sécurité de l'état précédent a été conservée."
+                    thread_id = None
+                    source_commit = None
+                elif job["kind"] == "delete_backup":
+                    from backup import BACKUPS
+                    site_id = job["site"]["id"]
+                    filename = job["payload"]["backup_filename"]
+                    if not filename.startswith(site_id + "-") or Path(filename).name != filename:
+                        raise ValueError("Invalid backup name")
+                    (BACKUPS / filename).unlink(missing_ok=True)
+                    reply = "Sauvegarde supprimée."
+                    thread_id = None
+                    source_commit = None
+                elif job["kind"] == "delete_site":
+                    from backup import BACKUPS
+                    site_id = job["site"]["id"]
+                    directory = tenant_dir(site_id)
+                    if (directory / "compose.yaml").exists():
+                        compose(site_id, ["down", "-v", "--remove-orphans"], timeout=600)
+                    for archive in BACKUPS.glob(f"{site_id}-*.wps1"):
+                        archive.unlink(missing_ok=True)
+                    shutil.rmtree(ROOT / "agents" / site_id, ignore_errors=True)
+                    shutil.rmtree(ROOT / "codex" / site_id, ignore_errors=True)
+                    shutil.rmtree(directory, ignore_errors=True)
+                    reply = "Site, volumes et sauvegardes supprimés."
+                    thread_id = None
+                    source_commit = None
                 else:
                     raise ValueError("Unknown job type")
                 api("/internal/jobs/result", {"job_id": job["id"], "status": completion_status if job["kind"] == "build" else "done", "reply": reply, "thread_id": thread_id, "source_commit": source_commit})

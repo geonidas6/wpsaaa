@@ -89,6 +89,7 @@ async def run():
             response = await client.put("/api/admin/billing/settings", headers=headers(admin_token), json={
                 "trial_days": 7, "trial_site_limit": settings["trial_site_limit"],
                 "global_site_limit": settings["global_site_limit"],
+                "max_backups_per_site": settings["max_backups_per_site"],
                 "fedapay_environment": settings["fedapay_environment"],
                 "fedapay_public_key": settings["fedapay_public_key"], "fedapay_secret_key": None})
             assert response.status_code == 200, response.text

@@ -1,10 +1,13 @@
 const $ = (id) => document.getElementById(id);
-const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "billingView", "adminView"];
+const pages = ["landing", "authView", "dashboardView", "createView", "studioView", "siteManageView", "billingView", "adminView"];
 let account = null;
 let selectedSite = null;
 let sites = [];
 let eventStream = null;
 let pollTimer = null;
+let manageTimer = null;
+let managedSite = null;
+let backupAction = null;
 let authMode = "signup";
 let resetToken = null;
 let pendingCreateKey = null;
@@ -30,11 +33,12 @@ function show(page) {
   $("impersonationBar").hidden = !account?.impersonating;
   $("impersonationText").textContent = account?.impersonating ? `Vous voyez le compte ${account.email} en tant que ${account.actor_email}. Toutes les actions sont tracées.` : "";
   if (page !== "studioView") { eventStream?.close(); eventStream = null; clearInterval(pollTimer); setAssistantOpen(false); }
+  if (page !== "siteManageView") { clearInterval(manageTimer); manageTimer = null; }
   window.scrollTo({ top: 0 });
 }
 
 function humanStatus(status) {
-  return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté", stopping: "Arrêt en cours", starting: "Démarrage en cours" })[status] || status;
+  return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté", stopping: "Arrêt en cours", starting: "Démarrage en cours", backing_up: "Sauvegarde en cours", restoring: "Restauration en cours", deleting_backup: "Suppression de sauvegarde", deleting_site: "Suppression du site" })[status] || status;
 }
 
 function slugify(value) { return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 44) || "votre-site"; }
@@ -165,10 +169,97 @@ function renderSites() {
     const url = document.createElement("p"); url.textContent = site.url.replace("https://", "");
     const pill = document.createElement("span"); pill.className = "status-pill"; pill.textContent = humanStatus(site.status);
     body.append(title, url, pill); card.append(art, body);
-    card.onclick = () => openStudio(site.id); card.onkeydown = (event) => { if (event.key === "Enter") openStudio(site.id); };
+    const manage = document.createElement("button"); manage.type = "button"; manage.className = "site-manage-link"; manage.textContent = "⚙"; manage.title = "Gérer les sauvegardes et l’historique"; manage.setAttribute("aria-label", `Gérer ${site.name}`);
+    manage.onclick = (event) => { event.stopPropagation(); manageSite(site.id); }; card.append(manage);
+    card.onclick = () => openStudio(site.id); card.onkeydown = (event) => { if (event.target === card && event.key === "Enter") openStudio(site.id); };
     $("siteGrid").append(card);
   });
 }
+
+const backupReady = (site) => ["published", "waiting_for_input", "failed"].includes(site.status);
+async function requestBackup(site, button) {
+  if (!site || !backupReady(site)) return;
+  button.disabled = true; button.classList.add("is-saving");
+  try {
+    await api(`/api/sites/${site.id}/backups`, { method: "POST" });
+    if (button === $("studioBackup")) { button.textContent = "↻ Sauvegarde…"; $("activityText").textContent = "Sauvegarde demandée"; }
+    if (managedSite?.id === site.id && $("siteManageView").hidden === false) await refreshManage();
+  } catch (e) {
+    button.classList.remove("is-saving"); button.disabled = false;
+    if (button === $("studioBackup")) alert(e.message); else error("manageError", e.message);
+  }
+}
+async function manageSite(id) {
+  try { managedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  show("siteManageView"); error("manageError", "");
+  await refreshManage();
+  manageTimer = setInterval(refreshManage, 4000);
+}
+async function refreshManage() {
+  if (!managedSite || $("siteManageView").hidden) return;
+  try {
+    const [site, data, history] = await Promise.all([
+      api(`/api/sites/${managedSite.id}`), api(`/api/sites/${managedSite.id}/backups`), api(`/api/sites/${managedSite.id}/history`),
+    ]);
+    managedSite = site;
+    $("manageTitle").textContent = site.name;
+    $("manageSubtitle").textContent = `${site.url.replace("https://", "")} · ${humanStatus(site.status)}`;
+    const busy = Boolean(data.active_operation);
+    $("manageBackup").disabled = busy || !backupReady(site);
+    $("manageBackup").classList.toggle("is-saving", busy && data.active_operation.kind === "backup");
+    $("manageOperation").textContent = busy ? `${({ backup: "Sauvegarde", restore: "Restauration", delete_backup: "Suppression de sauvegarde", delete_site: "Suppression du site" })[data.active_operation.kind]} ${data.active_operation.status === "pending" ? "en attente" : "en cours"}…` : "";
+    $("manageDelete").disabled = busy || !["published", "waiting_for_input", "failed", "stopped"].includes(site.status);
+    const list = $("backupList"); list.replaceChildren();
+    if (!data.backups.length) list.textContent = "Aucune sauvegarde disponible.";
+    for (const backup of data.backups) {
+      const row = document.createElement("div"); row.className = "backup-row";
+      const info = document.createElement("div"); const title = document.createElement("strong"); title.textContent = new Date(backup.created_at).toLocaleString("fr-FR");
+      const detail = document.createElement("small"); detail.textContent = `${({ manual: "Manuelle", scheduled: "Automatique", safety: "Avant restauration", imported: "Existante" })[backup.source] || backup.source} · ${(backup.size_bytes / 1048576).toFixed(1)} Mo`;
+      info.append(title, detail);
+      const actions = document.createElement("div"); actions.className = "backup-row-actions";
+      const restore = document.createElement("button"); restore.type = "button"; restore.textContent = "Restaurer"; restore.disabled = busy || !backupReady(site); restore.onclick = () => openBackupAction("restore", backup);
+      const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Supprimer"; remove.disabled = busy || !backupReady(site); remove.onclick = () => openBackupAction("delete", backup);
+      actions.append(restore, remove); row.append(info, actions); list.append(row);
+    }
+    const log = $("historyList"); log.replaceChildren();
+    if (!history.length) log.textContent = "Aucune opération enregistrée.";
+    for (const item of history) {
+      const row = document.createElement("div"); row.className = "history-row";
+      const kind = ({ provision: "Installation", build: "Modification IA", verify: "Publication", backup: "Sauvegarde", restore: "Restauration", delete_backup: "Suppression de sauvegarde", stop: "Arrêt", start: "Démarrage" })[item.kind] || item.kind;
+      row.textContent = `${new Date(item.created_at).toLocaleString("fr-FR")} · ${kind} · ${item.status}`; log.append(row);
+    }
+  } catch (e) { if (e.message === "Site introuvable") dashboard(); else error("manageError", e.message); }
+}
+function openBackupAction(mode, backup) {
+  backupAction = { mode, backup };
+  $("backupActionTitle").textContent = mode === "restore" ? "Restaurer cette sauvegarde ?" : mode === "delete_site" ? "Supprimer ce site définitivement ?" : "Supprimer cette sauvegarde ?";
+  $("backupActionText").textContent = mode === "restore" ? "La restauration remplace les données actuelles du site. Une sauvegarde de sécurité sera créée avant. Les boutiques WooCommerce actives nécessitent une restauration spécifique." : mode === "delete_site" ? "Le WordPress, ses volumes et toutes ses sauvegardes seront supprimés définitivement." : "Cette archive chiffrée sera supprimée définitivement.";
+  $("backupConfirmLabel").firstChild.textContent = mode === "restore" || mode === "delete_site" ? "Saisissez le nom du site" : "Saisissez SUPPRIMER";
+  $("backupConfirmInput").value = ""; error("backupActionError", ""); $("backupActionDialog").showModal();
+}
+$("closeBackupAction").onclick = () => $("backupActionDialog").close();
+$("backupActionForm").onsubmit = async (event) => {
+  event.preventDefault(); if (!managedSite || !backupAction) return;
+  const { mode, backup } = backupAction;
+  const expected = mode === "restore" || mode === "delete_site" ? managedSite.name : "SUPPRIMER";
+  if ($("backupConfirmInput").value !== expected) return error("backupActionError", `Saisissez exactement « ${expected} ».`);
+  $("backupActionSubmit").disabled = true;
+  try {
+    if (mode === "delete_site") {
+      await api(`/api/sites/${managedSite.id}`, { method: "DELETE", body: JSON.stringify({ confirm_name: expected }) });
+    } else {
+      await api(`/api/sites/${managedSite.id}/backups/${backup.id}${mode === "restore" ? "/restore" : ""}`,
+        mode === "restore" ? { method: "POST", body: JSON.stringify({ confirm_name: expected }) } : { method: "DELETE" });
+    }
+    $("backupActionDialog").close(); await refreshManage();
+  } catch (e) { error("backupActionError", e.message); }
+  finally { $("backupActionSubmit").disabled = false; }
+};
+$("manageBackup").onclick = () => requestBackup(managedSite, $("manageBackup"));
+$("manageDelete").onclick = () => managedSite && openBackupAction("delete_site", null);
+$("manageOpenStudio").onclick = () => managedSite && openStudio(managedSite.id);
+$("studioManage").onclick = () => selectedSite && manageSite(selectedSite.id);
+$("studioBackup").onclick = () => requestBackup(selectedSite, $("studioBackup"));
 
 async function openStudio(id) {
   try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
@@ -193,10 +284,14 @@ function updateStudio() {
   const site = selectedSite;
   $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
   $("retrySite").hidden = !["failed", "stopped"].includes(site.status);
+  const saving = site.status === "backing_up";
+  $("studioBackup").disabled = !["published", "waiting_for_input", "failed"].includes(site.status);
+  $("studioBackup").classList.toggle("is-saving", saving);
+  $("studioBackup").textContent = saving ? "↻ Sauvegarde…" : "↻ Sauvegarder";
   $("showCredentials").hidden = ["reserved", "provisioning"].includes(site.status);
   $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Assistant · réponse attendue" : "Assistant";
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
-  const ready = !["reserved", "provisioning", "stopped", "stopping", "starting"].includes(site.status);
+  const ready = !["reserved", "provisioning", "stopped", "stopping", "starting", "restoring", "deleting_site"].includes(site.status);
   $("previewEmpty").hidden = ready; $("siteFrame").hidden = !ready;
   if (ready && (!$("siteFrame").src || $("siteFrame").dataset.revision !== String(site.revision) || $("siteFrame").dataset.status !== site.status)) {
     refreshPreview();
@@ -373,14 +468,14 @@ async function renderAdminBilling() {
   const panel = $("adminDetail"); panel.replaceChildren(); panel.hidden = false; panel.classList.add("billing-admin");
   const settingsTitle = document.createElement("h2"); settingsTitle.textContent = "Réglages commerciaux";
   const settingsForm = document.createElement("form"); settingsForm.className = "admin-form";
-  settingsForm.append(adminField("Durée de l’essai en jours", "trial_days", data.settings.trial_days, "number"), adminField("Sites autorisés pendant l’essai", "trial_site_limit", data.settings.trial_site_limit, "number"), adminField("Capacité totale de sites sur ce serveur", "global_site_limit", data.settings.global_site_limit, "number"));
+  settingsForm.append(adminField("Durée de l’essai en jours", "trial_days", data.settings.trial_days, "number"), adminField("Sites autorisés pendant l’essai", "trial_site_limit", data.settings.trial_site_limit, "number"), adminField("Capacité totale de sites sur ce serveur", "global_site_limit", data.settings.global_site_limit, "number"), adminField("Sauvegardes maximum par site", "max_backups_per_site", data.settings.max_backups_per_site, "number"));
   const envLabel = document.createElement("label"); envLabel.textContent = "Environnement FedaPay";
   const env = document.createElement("select"); env.name = "fedapay_environment";
   for (const value of ["sandbox", "live"]) { const option = document.createElement("option"); option.value = value; option.textContent = value; option.selected = value === data.settings.fedapay_environment; env.append(option); } envLabel.append(env);
   settingsForm.append(envLabel, adminField("Clé publique FedaPay", "fedapay_public_key", data.settings.fedapay_public_key), adminField("Clé secrète FedaPay (laisser vide pour conserver)", "fedapay_secret_key", "", "password"));
   const saved = document.createElement("small"); saved.textContent = data.settings.fedapay_secret_configured ? "Clé secrète configurée." : "Clé secrète manquante.";
   const save = document.createElement("button"); save.type = "submit"; save.textContent = "Enregistrer les réglages"; settingsForm.append(saved, save);
-  settingsForm.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(settingsForm); await api("/api/admin/billing/settings", { method: "PUT", body: JSON.stringify({ ...values, trial_days: Number(values.trial_days), trial_site_limit: Number(values.trial_site_limit), global_site_limit: Number(values.global_site_limit), fedapay_secret_key: values.fedapay_secret_key || null }) }); await renderAdminBilling(); } catch (e) { error("adminError", e.message); } };
+  settingsForm.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(settingsForm); await api("/api/admin/billing/settings", { method: "PUT", body: JSON.stringify({ ...values, trial_days: Number(values.trial_days), trial_site_limit: Number(values.trial_site_limit), global_site_limit: Number(values.global_site_limit), max_backups_per_site: Number(values.max_backups_per_site), fedapay_secret_key: values.fedapay_secret_key || null }) }); await renderAdminBilling(); } catch (e) { error("adminError", e.message); } };
   const webhook = document.createElement("div"); webhook.className = "webhook-box";
   const webhookTitle = document.createElement("h3"); webhookTitle.textContent = "Webhook FedaPay";
   const instructions = document.createElement("p"); instructions.textContent = `URL : ${data.settings.webhook_url}. Configurez les événements transaction.approved et transaction.updated, puis ajoutez l’en-tête personnalisé X-Wpsass-Webhook-Key dans FedaPay. Autorisez aussi le domaine wpsass.it-sefako.com dans Applications avant de lancer Checkout.js.`;
