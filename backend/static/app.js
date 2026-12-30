@@ -16,6 +16,7 @@ let authMode = "signup";
 let resetToken = null;
 let pendingCreateKey = null;
 let adminTab = "users";
+let deletingClient = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
@@ -660,8 +661,18 @@ async function renderAdminTab() {
       const users = await api(`/api/admin/users?search=${encodeURIComponent($("adminSearch").value)}`);
       for (const user of users) {
         const row = document.createElement("div"); row.className = "admin-row";
-        row.append(adminCell(user.email), adminCell(user.is_admin ? "Administrateur" : (user.is_disabled ? "Suspendu" : "Client")), adminCell(`${user.sites} site(s)`), adminCell(new Date(user.created_at).toLocaleDateString("fr-FR")));
-        if (!user.is_admin) { const actions = document.createElement("div"); actions.className = "admin-actions"; const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } }; const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } }; const access = document.createElement("button"); access.type = "button"; access.textContent = "Accès / essai"; access.onclick = () => adminUserAccess(user); actions.append(button, toggle, access); row.append(actions); }
+        row.append(adminCell(user.email), adminCell(user.is_admin ? "Administrateur" : user.deletion_pending ? "Suppression en cours" : (user.is_disabled ? "Suspendu" : "Client")), adminCell(`${user.sites} site(s)`), adminCell(new Date(user.created_at).toLocaleDateString("fr-FR")));
+        if (!user.is_admin) {
+          const actions = document.createElement("div"); actions.className = "admin-actions";
+          if (!user.deletion_pending) {
+            const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } };
+            const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+            const access = document.createElement("button"); access.type = "button"; access.textContent = "Accès / essai"; access.onclick = () => adminUserAccess(user);
+            const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Supprimer"; remove.className = "danger-action"; remove.onclick = () => openClientDelete(user);
+            actions.append(button, toggle, access, remove);
+          }
+          row.append(actions);
+        }
         $("adminTable").append(row);
       }
     } else if (adminTab === "sites") {
@@ -693,6 +704,26 @@ async function adminSiteDetail(id) {
     for (const msg of data.messages) { const line = document.createElement("p"); line.textContent = `${msg.role} : ${msg.content}`; panel.append(line); }
   } catch (e) { error("adminError", e.message); }
 }
+function openClientDelete(user) {
+  deletingClient = user;
+  $("clientDeleteText").textContent = `${user.email} et ses ${user.sites} site(s) seront supprimés définitivement, avec leurs sauvegardes de site et accès WordPress. Les anciennes archives globales expirent selon leur durée de conservation.`;
+  $("clientDeleteEmail").value = "";
+  error("clientDeleteError", "");
+  $("clientDeleteDialog").showModal();
+}
+$("closeClientDelete").onclick = () => $("clientDeleteDialog").close();
+$("clientDeleteForm").onsubmit = async (event) => {
+  event.preventDefault();
+  if (!deletingClient) return;
+  if ($("clientDeleteEmail").value.trim() !== deletingClient.email) return error("clientDeleteError", "Saisissez exactement l’adresse e-mail du client.");
+  $("clientDeleteSubmit").disabled = true;
+  try {
+    await api(`/api/admin/users/${deletingClient.id}`, { method: "DELETE", body: JSON.stringify({ confirm_email: deletingClient.email }) });
+    $("clientDeleteDialog").close();
+    await renderAdminTab();
+  } catch (e) { error("clientDeleteError", e.message); }
+  finally { $("clientDeleteSubmit").disabled = false; }
+};
 document.querySelectorAll("[data-admin-tab]").forEach((button) => button.onclick = () => { adminTab = button.dataset.adminTab; renderAdminTab(); });
 $("adminRefresh").onclick = admin;
 $("adminSearch").oninput = () => { if (adminTab === "users") renderAdminTab(); };

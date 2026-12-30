@@ -63,10 +63,10 @@ async def run():
             for _ in range(25):
                 await asyncio.sleep(1)
                 async with platform.Session() as session:
-                    state = (await session.get(platform.Site, site_id)).status
-                if state == "deleted":
+                    state = await session.get(platform.Site, site_id)
+                if state is None:
                     break
-            assert state == "deleted", state
+            assert state is None, state
             assert (await client.get(f"/api/sites/{site_id}", headers=headers(owner_token))).status_code == 404
             assert all(row["id"] != site_id for row in (await client.get("/api/sites", headers=headers(owner_token))).json())
             completed = True

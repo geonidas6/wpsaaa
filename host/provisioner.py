@@ -45,11 +45,17 @@ def api(path: str, data: dict | None = None):
     request = urllib.request.Request(API + path, data=body, headers={
         "Content-Type": "application/json", "X-Provisioner-Token": env_values()["WPSASS_PROVISIONER_TOKEN"]
     }, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return None if response.status == 204 else json.load(response)
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(f"Wpsass API {path} failed: HTTP {error.code}") from error
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return None if response.status == 204 else json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in {502, 503, 504} or attempt == 3:
+                raise RuntimeError(f"Wpsass API {path} failed: HTTP {error.code}") from error
+        except urllib.error.URLError:
+            if attempt == 3:
+                raise
+        time.sleep(2 ** attempt)
 
 
 def tenant_dir(site_id: str) -> Path:
@@ -653,8 +659,8 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
         stderr_thread.join(timeout=5)
     stdout = "".join(stdout_parts)[-200_000:]
     stderr = "".join(stderr_parts)[-200_000:]
-    log_dir = ROOT / "agent-logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = ROOT / "agent-logs" / site_id
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     log = log_dir / (job["id"] + ".jsonl")
     captured = redact_site((stdout + "\n" + stderr)[-200_000:], site_id)
     log.write_text(captured)
@@ -760,6 +766,32 @@ def remove_orphan_agents() -> None:
         run(["docker", "rm", "-f", container_id], timeout=60)
 
 
+def destroy_site(site_id: str, log_job_ids: list[str]) -> None:
+    from backup import BACKUPS
+    directory = tenant_dir(site_id)
+    project = "wpsass-site-" + site_id[:12]
+    if (directory / "compose.yaml").exists():
+        compose(site_id, ["down", "-v", "--remove-orphans"], timeout=600)
+    label = "label=com.docker.compose.project=" + project
+    for container_id in run(["docker", "ps", "-aq", "--filter", label]).splitlines():
+        run(["docker", "rm", "-f", container_id], timeout=60)
+    for volume_id in run(["docker", "volume", "ls", "-q", "--filter", label]).splitlines():
+        run(["docker", "volume", "rm", volume_id], timeout=60)
+    for network_id in run(["docker", "network", "ls", "-q", "--filter", label]).splitlines():
+        run(["docker", "network", "rm", network_id], timeout=60)
+    for archive in BACKUPS.glob(f"{site_id}-*.wps1"):
+        archive.unlink()
+    for job_id in log_job_ids:
+        if SITE_RE.fullmatch(job_id):
+            (ROOT / "agent-logs" / f"{job_id}.jsonl").unlink(missing_ok=True)
+    for path in (ROOT / "agent-logs" / site_id, ROOT / "agents" / site_id, ROOT / "codex" / site_id, directory):
+        if path.exists():
+            shutil.rmtree(path)
+    for resource, args in (("containers", ["ps", "-aq"]), ("volumes", ["volume", "ls", "-q"]), ("networks", ["network", "ls", "-q"])):
+        if run(["docker", *args, "--filter", label]).strip():
+            raise RuntimeError(f"Tenant Docker {resource} remain after deletion")
+
+
 def main() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
     from codex_usage import publish_forever
@@ -853,16 +885,8 @@ def main() -> None:
                     thread_id = None
                     source_commit = None
                 elif job["kind"] == "delete_site":
-                    from backup import BACKUPS
                     site_id = job["site"]["id"]
-                    directory = tenant_dir(site_id)
-                    if (directory / "compose.yaml").exists():
-                        compose(site_id, ["down", "-v", "--remove-orphans"], timeout=600)
-                    for archive in BACKUPS.glob(f"{site_id}-*.wps1"):
-                        archive.unlink(missing_ok=True)
-                    shutil.rmtree(ROOT / "agents" / site_id, ignore_errors=True)
-                    shutil.rmtree(ROOT / "codex" / site_id, ignore_errors=True)
-                    shutil.rmtree(directory, ignore_errors=True)
+                    destroy_site(site_id, job["payload"].get("log_job_ids", []))
                     reply = "Site, volumes et sauvegardes supprimés."
                     thread_id = None
                     source_commit = None

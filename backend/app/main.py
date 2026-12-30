@@ -60,6 +60,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(Text)
     is_admin: Mapped[bool] = mapped_column(default=False)
     is_disabled: Mapped[bool] = mapped_column(default=False)
+    deletion_pending: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verification_required: Mapped[bool] = mapped_column(default=False)
@@ -588,6 +589,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE sites ADD COLUMN IF NOT EXISTS admin_credentials_ciphertext text"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_disabled boolean NOT NULL DEFAULT false"))
+        await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_pending boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at timestamptz"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_required boolean NOT NULL DEFAULT false"))
         await conn.execute(sql_text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at timestamptz"))
@@ -1145,6 +1147,31 @@ async def require_idle_site(site: Site, session: AsyncSession) -> None:
         raise HTTPException(409, "Une opération est déjà en cours sur ce site")
 
 
+async def purge_user_data(user: User, session: AsyncSession) -> None:
+    """Remove local account data after its last tenant has been destroyed."""
+    remaining = await session.scalar(select(Site.id).where(Site.user_id == user.id).limit(1))
+    if remaining:
+        raise RuntimeError("Des sites existent encore pour ce client")
+    await session.execute(delete(LoginSession).where((LoginSession.user_id == user.id) | (LoginSession.impersonated_user_id == user.id)))
+    await session.execute(delete(AuthToken).where(AuthToken.user_id == user.id))
+    await session.execute(delete(Subscription).where(Subscription.user_id == user.id))
+    await session.execute(delete(Payment).where(Payment.user_id == user.id))
+    await session.execute(delete(AuditEvent).where((AuditEvent.actor_user_id == user.id) | (AuditEvent.target_user_id == user.id)))
+    guard_key = hmac.new(PROVISIONER_TOKEN.encode(), user.email.encode(), hashlib.sha256).hexdigest()
+    await session.execute(delete(LoginGuard).where(LoginGuard.key == guard_key))
+    await session.delete(user)
+
+
+async def purge_site_data(site: Site, session: AsyncSession) -> None:
+    await session.execute(delete(BackupRecord).where(BackupRecord.site_id == site.id))
+    await session.execute(delete(Message).where(Message.site_id == site.id))
+    await session.execute(delete(Event).where(Event.site_id == site.id))
+    await session.execute(delete(AuditEvent).where(AuditEvent.target_site_id == site.id))
+    await session.execute(delete(Job).where(Job.site_id == site.id))
+    await session.delete(site)
+    await session.flush()
+
+
 @app.delete("/api/sites/{site_id}", status_code=202)
 async def delete_site(site_id: str, data: dict, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
@@ -1352,6 +1379,13 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
     async with session.begin():
         expired = (await session.scalars(select(Job).where(Job.status == "running", Job.lease_until < now()).with_for_update(skip_locked=True))).all()
         for stale in expired:
+            stale_site = await session.get(Site, stale.site_id)
+            stale_owner = await session.get(User, stale_site.user_id)
+            if stale_owner.deletion_pending and stale.kind != "delete_site":
+                stale.status = "stopped"
+                stale.lease_until = None
+                stale.finished_at = now()
+                continue
             stale.status = "pending"
             stale.lease_until = None
             stale.started_at = None
@@ -1368,6 +1402,12 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
         row.lease_until = now() + timedelta(seconds=90)
         row.attempts += 1
         site = await session.get(Site, row.site_id)
+        owner = await session.get(User, site.user_id)
+        if owner.deletion_pending and row.kind != "delete_site":
+            row.status = "stopped"
+            row.lease_until = None
+            row.finished_at = now()
+            return Response(status_code=204)
         if row.kind == "provision":
             site.status = "provisioning"
         elif row.kind == "verify":
@@ -1387,8 +1427,9 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
         site.updated_at = now()
         stage = {"provision": "Préparation de WordPress", "verify": "Vérification du site public", "stop": "Arrêt du site", "start": "Démarrage du site", "backup": "Sauvegarde en cours", "restore": "Restauration en cours", "delete_backup": "Suppression de la sauvegarde", "delete_site": "Suppression du site"}.get(row.kind, "Modification en cours")
         session.add(Event(site_id=site.id, kind="stage", text=stage))
-        owner = await session.get(User, site.user_id)
         payload = json.loads(row.payload)
+        if row.kind == "delete_site":
+            payload["log_job_ids"] = (await session.scalars(select(Job.id).where(Job.site_id == site.id))).all()
         if payload.get("backup_id"):
             backup = await session.get(BackupRecord, payload["backup_id"])
             if not backup or backup.site_id != site.id:
@@ -1422,8 +1463,9 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
     row.status = data.status
     row.finished_at = now()
     row.lease_until = None
-    provisioned = row.kind == "provision" and data.status == "done"
-    built = row.kind == "build" and data.status == "done"
+    owner = await session.get(User, site.user_id)
+    provisioned = row.kind == "provision" and data.status == "done" and not owner.deletion_pending
+    built = row.kind == "build" and data.status == "done" and not owner.deletion_pending
     if provisioned:
         site.status, default_stage = "building", "WordPress prêt"
     elif built:
@@ -1472,16 +1514,14 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
         if item:
             item.status = "available"
     if row.kind == "delete_site" and data.status == "done":
-        site.name = "Site supprimé"
-        site.description = ""
-        site.reference_url = None
-        site.admin_credentials_ciphertext = None
-        site.codex_thread_id = None
-        site.source_commit = None
-        await session.execute(delete(BackupRecord).where(BackupRecord.site_id == site.id))
-        await session.execute(delete(Message).where(Message.site_id == site.id))
-        await session.execute(delete(Event).where(Event.site_id == site.id))
-        await session.execute(delete(Job).where(Job.site_id == site.id, Job.id != row.id))
+        await purge_site_data(site, session)
+        if owner.deletion_pending and not await session.scalar(select(Site.id).where(Site.user_id == owner.id).limit(1)):
+            await purge_user_data(owner, session)
+        await session.commit()
+        return {"ok": True}
+    if owner.deletion_pending and row.kind != "delete_site":
+        site.status = "deleting_site"
+        site.current_stage = "Suppression du compte demandée"
     if row.kind != "delete_site" or data.status != "done":
         session.add(Event(site_id=site.id, kind="stage", text=site.current_stage))
     await session.commit()
@@ -1527,7 +1567,7 @@ async def admin_users(_: Annotated[User, Depends(admin_actor)], session: Annotat
     result = []
     for user in rows:
         count = await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))
-        result.append({"id": user.id, "email": user.email, "is_admin": user.is_admin, "is_disabled": user.is_disabled, "sites": count, "created_at": user.created_at.isoformat(), "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)})
+        result.append({"id": user.id, "email": user.email, "is_admin": user.is_admin, "is_disabled": user.is_disabled, "deletion_pending": user.deletion_pending, "sites": count, "created_at": user.created_at.isoformat(), "billing": await entitlement(user, session), "verification_required": user.verification_required, "email_verified": bool(user.email_verified_at)})
     return result
 
 
@@ -1728,12 +1768,50 @@ async def admin_sites(_: Annotated[User, Depends(admin_actor)], session: Annotat
 async def admin_update_user(user_id: str, data: AdminUserUpdate, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     target = await session.get(User, user_id)
-    if not target or target.is_admin:
+    if not target or target.is_admin or target.deletion_pending:
         raise HTTPException(404, "Client introuvable")
     target.is_disabled = data.disabled
     session.add(AuditEvent(actor_user_id=actor.id, action="client_disabled" if data.disabled else "client_enabled", target_user_id=target.id))
     await session.commit()
     return {"id": target.id, "disabled": target.is_disabled}
+
+
+@app.delete("/api/admin/users/{user_id}", status_code=202)
+async def admin_delete_user(user_id: str, data: dict, request: Request, identity: Annotated[tuple[User, User, LoginSession], Depends(session_identity)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    actor, _, login_session = identity
+    if not actor.is_admin or login_session.impersonated_user_id:
+        raise HTTPException(403, "Quittez l'impersonation pour supprimer un client")
+    await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:user_id))"), {"user_id": user_id})
+    user = await session.get(User, user_id)
+    if not user or user.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    if data.get("confirm_email") != user.email:
+        raise HTTPException(422, "Saisissez exactement l'adresse e-mail du client")
+    if user.deletion_pending:
+        count = await session.scalar(select(func.count(Site.id)).where(Site.user_id == user.id))
+        if not count:
+            await purge_user_data(user, session)
+            await session.commit()
+        return {"queued": bool(count), "sites": count}
+    user.deletion_pending = True
+    user.is_disabled = True
+    await session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
+    await session.execute(delete(AuthToken).where(AuthToken.user_id == user.id))
+    await session.execute(sql_text("UPDATE login_sessions SET impersonated_user_id = NULL WHERE impersonated_user_id = :user_id"), {"user_id": user.id})
+    sites = (await session.scalars(select(Site).where(Site.user_id == user.id).order_by(Site.created_at))).all()
+    for site in sites:
+        await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtext(:site_id))"), {"site_id": site.id})
+        await session.execute(delete(Job).where(Job.site_id == site.id, Job.status == "pending", Job.kind != "delete_site"))
+        deletion = await session.scalar(select(Job.id).where(Job.site_id == site.id, Job.kind == "delete_site", Job.status.in_(["pending", "running"])))
+        if not deletion:
+            session.add(Job(site_id=site.id, kind="delete_site"))
+        site.current_stage = "Suppression du compte demandée"
+        session.add(Event(site_id=site.id, kind="stage", text=site.current_stage))
+    if not sites:
+        await purge_user_data(user, session)
+    await session.commit()
+    return {"queued": bool(sites), "sites": len(sites)}
 
 
 @app.get("/api/admin/sites/{site_id}")
@@ -1764,7 +1842,7 @@ async def admin_impersonate(user_id: str, request: Request, identity: Annotated[
     if not actor.is_admin:
         raise HTTPException(403, "Administration réservée")
     target = await session.get(User, user_id)
-    if not target or target.is_admin:
+    if not target or target.is_admin or target.deletion_pending:
         raise HTTPException(404, "Client introuvable")
     login_session.impersonated_user_id = target.id
     session.add(AuditEvent(actor_user_id=actor.id, action="impersonate_start", target_user_id=target.id))
