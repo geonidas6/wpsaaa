@@ -5,6 +5,7 @@
 - Code produit : dépôt Git indépendant `/opt/wpsass`.
 - Aucun changement dans `/opt/ade` ou son workspace Wpsass.
 - ADE ne suit pas ce dépôt automatiquement. Importer le dépôt Git Wpsass dans ADE avant de lui demander de poursuivre. Ne pas copier les secrets, volumes WordPress ou données clients dans son workspace.
+- Un bundle Git complet est préparé dans `/opt/wpsass-handoff.bundle`. Après chaque nouveau commit, le régénérer avec `git bundle create /opt/wpsass-handoff.bundle --all` depuis `/opt/wpsass`.
 - Lire `AGENTS.md`, `README.md` et les documents de conception du dossier `docs/` avant toute modification.
 
 ## Composants en service sur cet hôte
