@@ -214,7 +214,7 @@ def wants_commerce(message: str) -> bool:
     value = message.lower()
     if re.search(r"\b(supprime|retire|enl[eè]ve|sans|pas de)\s+(?:la |le |une |un )?(?:boutique|woocommerce|e[- ]?commerce|panier)\b", value):
         return False
-    return bool(re.search(r"\b(boutique|woocommerce|e[- ]?commerce|panier|vente de produits|shop)\b", value))
+    return bool(re.search(r"\b(boutique|woocommerce|e[- ]?commerce|panier|shop|vendre|vente (?:de |en ligne)|catalogue de produits|commandes en ligne)\b", value))
 
 
 def ensure_woocommerce(site_id: str) -> None:
