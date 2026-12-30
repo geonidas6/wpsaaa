@@ -19,7 +19,7 @@ let adminTab = "users";
 let deletingClient = null;
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
+  const response = await fetch(path, { ...options, credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
   if (!response.ok) {
     let detail = `Erreur ${response.status}`;
     try {
