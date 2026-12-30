@@ -343,7 +343,7 @@ class AdminTrialIn(BaseModel):
 
 class SiteIn(BaseModel):
     name: str = Field(min_length=2, max_length=160)
-    description: str = Field(min_length=15, max_length=12000)
+    description: str = Field(min_length=1, max_length=12000)
     language: str = Field(default="fr_FR", max_length=16)
     reference_url: str | None = Field(default=None, max_length=2048)
 
@@ -1010,6 +1010,10 @@ async def list_sites(user: Annotated[User, Depends(current_user)], session: Anno
 @app.post("/api/sites", status_code=201)
 async def create_site(data: SiteIn, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)], idempotency_key: str | None = Header(default=None)):
     check_origin(request)
+    if len(data.name.strip()) < 2:
+        raise HTTPException(422, "Saisissez un nom de site d'au moins deux caractères")
+    if not data.description.strip():
+        raise HTTPException(422, "Décrivez votre site en quelques mots")
     if idempotency_key and (len(idempotency_key) > 100 or not re.fullmatch(r"[A-Za-z0-9._-]+", idempotency_key)):
         raise HTTPException(422, "Identifiant de requête invalide")
     reference = await checked_reference_url(data.reference_url)

@@ -8,7 +8,7 @@ Le [dossier de conception](docs/CONCEPTION.md) fixe les décisions initiales. Le
 
 - Nouveau WordPress indépendant pour chaque site, avec Elementor gratuit.
 - Codex CLI comme agent de construction, une conversation persistante par site.
-- Nom du site, description, langue et URL de référence facultative à la création.
+- Nom du site, courte description (même un mot), langue et URL de référence facultative à la création. Les erreurs de saisie indiquent le champ à corriger.
 - Adresse automatique sous `it-sefako.com`, avec labels Traefik sur les conteneurs publics.
 - L'IA agit sans demandes de confirmation ; elle pose des questions seulement pour obtenir des informations indispensables.
 - Les clients peuvent accéder à `wp-admin`. La conception prévoit plusieurs sites par compte.

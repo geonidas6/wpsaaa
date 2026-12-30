@@ -22,7 +22,20 @@ async function api(path, options = {}) {
   const response = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
   if (!response.ok) {
     let detail = `Erreur ${response.status}`;
-    try { const data = await response.json(); detail = typeof data.detail === "string" ? data.detail : detail; } catch {}
+    try {
+      const data = await response.json();
+      if (typeof data.detail === "string") detail = data.detail;
+      else if (Array.isArray(data.detail) && data.detail.length) {
+        const fields = { name: "Nom du site", description: "Description du site", language: "Langue", reference_url: "Site de référence" };
+        detail = data.detail.map((item) => {
+          const field = fields[item.loc?.at(-1)] || item.loc?.at(-1) || "Champ";
+          if (item.type === "string_too_short") return `${field} : au moins ${item.ctx?.min_length || 1} caractère(s).`;
+          if (item.type === "string_too_long") return `${field} : ${item.ctx?.max_length || "moins de"} caractères maximum.`;
+          if (item.type === "missing") return `${field} est obligatoire.`;
+          return `${field} : ${item.msg || "valeur invalide"}.`;
+        }).join(" ");
+      }
+    } catch {}
     throw new Error(detail);
   }
   return response.status === 204 ? null : response.json();

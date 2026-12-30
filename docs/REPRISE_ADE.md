@@ -24,6 +24,7 @@ Les variables privées de la plateforme vivent dans `/etc/wpsass/platform.env` (
 
 - Page publique Wpsass et API de santé servies avec certificat valide.
 - Inscription, connexion et création de deux sites depuis l'API ; le second compte obtient 404 sur six routes du premier site.
+- Création vérifiée avec un nouveau compte d'essai et une description d'un mot. Le formulaire accepte ce brief court et affiche désormais le champ précis si l'API renvoie une erreur de validation 422. Le site et le compte jetables du test ont été supprimés ; le provisionneur hôte a été relancé.
 - Provisionnement WordPress, MariaDB et Elementor gratuit ; réseaux, volumes et labels Traefik propres à chaque tenant.
 - Site de recette éditorial `carnet-des-jardins-imaginaires.it-sefako.com` : accueil et À propos Elementor, trois récits, illustrations générées pour ce site, HTTPS valide, liens et rendus 320/390/768/1440 px contrôlés. Ticket WordPress propriétaire testé ; relecture refusée.
 - Site de recette floral `atelier-test-wpsass.it-sefako.com` : pages Elementor visibles ; état `waiting_for_input` car coordonnées et formulaire réel manquent.
