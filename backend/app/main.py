@@ -86,6 +86,12 @@ class CodexUsage(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class CodexSettings(Base):
+    __tablename__ = "codex_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+
 class AuthToken(Base):
     __tablename__ = "auth_tokens"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -124,7 +130,7 @@ class Plan(Base):
 class Subscription(Base):
     __tablename__ = "subscriptions"
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
-    plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id"))
+    plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), nullable=True)
     site_limit: Mapped[int] = mapped_column(Integer)
     current_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20), default="active")
@@ -333,8 +339,13 @@ class CheckoutIn(BaseModel):
 
 
 class AdminSubscriptionGrantIn(BaseModel):
-    plan_id: str
+    plan_id: str | None = None
     days: int = Field(ge=1, le=366)
+    site_limit: int = Field(default=3, ge=1, le=100)
+
+
+class CodexModelIn(BaseModel):
+    model: str | None = Field(default=None, max_length=80)
 
 
 class AdminTrialIn(BaseModel):
@@ -600,6 +611,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("ALTER TABLE billing_settings ADD COLUMN IF NOT EXISTS max_backups_per_site integer NOT NULL DEFAULT 7"))
         await conn.execute(sql_text("INSERT INTO billing_settings (id, trial_days, trial_site_limit, global_site_limit, max_backups_per_site, fedapay_environment) VALUES (1, 7, 3, :limit, 7, 'sandbox') ON CONFLICT (id) DO NOTHING"), {"limit": MAX_TOTAL_SITES})
         await conn.execute(sql_text("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_payment_id varchar(36)"))
+        await conn.execute(sql_text("ALTER TABLE subscriptions ALTER COLUMN plan_id DROP NOT NULL"))
         await conn.execute(sql_text("INSERT INTO smtp_settings (id, enabled, port, tls_mode) VALUES (1, false, 587, 'starttls') ON CONFLICT (id) DO NOTHING"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
         await conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS context text NOT NULL DEFAULT '[]'"))
@@ -1324,6 +1336,28 @@ async def admin_codex_usage(_: Annotated[User, Depends(admin_actor)], session: A
             "stale": not row or row.updated_at < now() - timedelta(minutes=3)}
 
 
+@app.get("/api/admin/codex/model")
+async def admin_codex_model(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    row = await session.get(CodexSettings, 1)
+    return {"model": row.model if row else None}
+
+
+@app.put("/api/admin/codex/model")
+async def admin_set_codex_model(data: CodexModelIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    model = (data.model or "").strip() or None
+    if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model):
+        raise HTTPException(422, "Nom de modèle Codex invalide")
+    row = await session.get(CodexSettings, 1)
+    if not row:
+        row = CodexSettings(id=1)
+        session.add(row)
+    row.model = model
+    session.add(AuditEvent(actor_user_id=actor.id, action="codex_model_updated"))
+    await session.commit()
+    return {"model": model}
+
+
 @app.post("/internal/backups/policy")
 async def internal_backup_policy(_: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
     return {"max_backups_per_site": (await settings_row(session)).max_backups_per_site}
@@ -1455,7 +1489,9 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
             message = await session.get(Message, payload["message_id"])
             payload["message"] = message.content if message and message.site_id == site.id else ""
             payload["message_targets"] = json.loads(message.context or "[]") if message and message.site_id == site.id else []
-        return {"id": row.id, "kind": row.kind, "site": site_json(site), "owner_email": owner.email, "reference_url": site.reference_url, "payload": payload, "thread_id": site.codex_thread_id}
+        codex_settings = await session.get(CodexSettings, 1)
+        return {"id": row.id, "kind": row.kind, "site": site_json(site), "owner_email": owner.email, "reference_url": site.reference_url, "payload": payload, "thread_id": site.codex_thread_id,
+                "codex_model": codex_settings.model if codex_settings else None}
 
 
 @app.post("/internal/jobs/{job_id}/heartbeat")
@@ -1741,19 +1777,22 @@ async def admin_verify_user_email(user_id: str, request: Request, actor: Annotat
 async def admin_grant_subscription(user_id: str, data: AdminSubscriptionGrantIn, request: Request, actor: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
     user = await session.get(User, user_id)
-    plan = await session.get(Plan, data.plan_id)
-    if not user or user.is_admin or not plan:
-        raise HTTPException(404, "Client ou offre introuvable")
+    if not user or user.is_admin:
+        raise HTTPException(404, "Client introuvable")
+    plan = await session.get(Plan, data.plan_id) if data.plan_id else None
+    if data.plan_id and not plan:
+        raise HTTPException(404, "Offre introuvable")
+    site_limit = plan.site_limit if plan else data.site_limit
     subscription = await session.get(Subscription, user.id)
     end = now() + timedelta(days=data.days)
     if subscription:
-        subscription.plan_id = plan.id
-        subscription.site_limit = plan.site_limit
+        subscription.plan_id = plan.id if plan else None
+        subscription.site_limit = site_limit
         subscription.current_period_end = end
         subscription.status = "active"
         subscription.last_payment_id = None
     else:
-        session.add(Subscription(user_id=user.id, plan_id=plan.id, site_limit=plan.site_limit,
+        session.add(Subscription(user_id=user.id, plan_id=plan.id if plan else None, site_limit=site_limit,
             current_period_end=end, status="active"))
     session.add(AuditEvent(actor_user_id=actor.id, action="client_subscription_granted", target_user_id=user.id))
     await session.commit()

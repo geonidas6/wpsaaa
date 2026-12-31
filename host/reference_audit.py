@@ -50,6 +50,9 @@ class InventoryParser(HTMLParser):
         if tag == "img" and data.get("src"):
             marker = (data.get("class", "") + " " + data.get("alt", "") + " " + data.get("id", "")).lower()
             if "logo" in marker:
+                variants = [item.strip().split()[0] for item in data.get("srcset", "").split(",") if item.strip()]
+                if variants:
+                    self.logos.append(urljoin(self.base, variants[-1]))
                 self.logos.append(urljoin(self.base, data["src"]))
 
     def handle_endtag(self, tag):
@@ -88,6 +91,8 @@ def inventory(url: str, max_pages: int = 12) -> dict:
                 if len(html) > 1_000_000:
                     raise ValueError("Reference page too large")
                 final_url = response.geturl()
+                if not pages:
+                    origin = urlsplit(final_url).hostname
                 if urlsplit(final_url).hostname != origin:
                     continue
                 charset = response.headers.get_content_charset() or "utf-8"

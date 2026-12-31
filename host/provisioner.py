@@ -615,6 +615,8 @@ Travaille le design en plusieurs passes : direction visuelle adaptée à la marq
 Le travail doit être réellement enregistré dans WordPress avant d'annoncer qu'il est terminé.
 Termine par l'objet JSON demandé : status, summary, questions et checks. Ne marque done que si toutes les fonctions promises sont réellement opérationnelles et vérifiées.'''
     command = ["docker", "run", "--rm", "--interactive", "--name", "wpsass-agent-" + job["id"][:12], "--label", "wpsass.agent=1", "--network", "wpsass-site-" + site_id[:12] + "_private", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "-v", f"{agent_dir}:/work", "-v", f"{codex_home}:/codex", "-v", f"{SOCKET}:/run/wpsass/tools.sock", "-v", f"{CODEX_BIN}:/usr/local/bin/codex:ro", "-v", f"{CODEX_BIN.parent / 'codex-code-mode-host'}:/usr/local/bin/codex-code-mode-host:ro", "-v", f"{CODEX_BIN.parent / 'codex-exec-server'}:/usr/local/bin/codex-exec-server:ro", "-e", "CODEX_HOME=/codex", "-e", f"WPSASS_SITE_ID={site_id}", "-e", "WPSASS_SITE_TOKEN", "-w", "/work", "wpsass-agent:local", "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--output-schema", "/work/result.schema.json"]
+    if job.get("codex_model"):
+        command.extend(["--model", job["codex_model"]])
     if job.get("thread_id"):
         command.extend(["resume", job["thread_id"], "-"])
     else:
@@ -688,6 +690,8 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
         raise RuntimeError("Codex timed out after 30 minutes")
     if process.returncode:
         subprocess.run(["docker", "rm", "-f", "wpsass-agent-" + job["id"][:12]], capture_output=True, timeout=30, check=False)
+        if "usage limit" in (stdout + stderr).lower():
+            raise RuntimeError("Quota Codex du serveur atteint. Réessayez après sa réinitialisation ou vérifiez l'abonnement Codex.")
         raise RuntimeError((stderr or stdout)[-1500:])
     verify_changed_pages(site_id, before_pages, page_snapshot(site_id))
     try:

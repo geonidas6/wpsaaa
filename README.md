@@ -40,6 +40,8 @@ Une URL HTTPS mentionnée dans le brief est reconnue même si le champ « Site d
 
 Clients et admins disposent de « Mon profil » pour modifier leur nom, e-mail, téléphone et mot de passe. L'admin voit également les fenêtres de quota du compte Codex utilisé par le serveur, avec le pourcentage restant et la réinitialisation. Ces limites concernent le compte serveur partagé, pas un quota individuel par client.
 
+Dans Administration, l'admin peut définir le modèle Codex pour les prochaines tâches ; un champ vide conserve le modèle par défaut du CLI. Le modèle est passé au CLI lors de la construction, y compris lors de la reprise d'un fil. Dans Clients → Essai / abonnement, l'admin peut attribuer une offre existante ou créer un accès manuel avec une durée et un nombre de sites, sans paiement ni offre publique. Chaque modification est inscrite dans le journal d'audit. Le nom du modèle doit correspondre à un modèle réellement disponible pour le compte Codex du serveur.
+
 La vérification des adresses et la récupération de compte sont implémentées avec un SMTP optionnel configurable dans l'administration ; aucun serveur SMTP réel n'a encore été fourni ni testé. Les sauvegardes ne sont pas encore copiées hors de l'hôte. La plateforme n'est donc **pas prête pour une ouverture commerciale générale**.
 
 Le code source est publié dans [geonidas6/wpsaaa](https://github.com/geonidas6/wpsaaa). Le projet ADE nommé Wpsass n'est pas synchronisé automatiquement avec `/opt/wpsass`. Aucun fichier ADE n'a été modifié. Pour une reprise ultérieure dans ADE, importer ce dépôt Git ou lui fournir un bundle Git ; les secrets de `/etc/wpsass`, les sauvegardes et les volumes clients restent sur l'hôte.

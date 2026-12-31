@@ -585,12 +585,15 @@ async function adminUserAccess(user) {
     const trialSave = document.createElement("button"); trialSave.type = "submit"; trialSave.textContent = "Mettre à jour l’essai"; trialForm.append(trialSave);
     trialForm.onsubmit = async (event) => { event.preventDefault(); try { await api(`/api/admin/users/${user.id}/trial`, { method: "POST", body: JSON.stringify({ days_from_now: Number(formValues(trialForm).days_from_now) }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
     const subForm = document.createElement("form"); subForm.className = "admin-form";
-    const label = document.createElement("label"); label.textContent = "Offre attribuée manuellement";
+    const label = document.createElement("label"); label.textContent = "Offre à attribuer";
     const select = document.createElement("select"); select.name = "plan_id";
+    const manual = document.createElement("option"); manual.value = ""; manual.textContent = "Accès manuel sans offre payante"; select.append(manual);
     for (const plan of data.plans) { const option = document.createElement("option"); option.value = plan.id; option.textContent = `${plan.name} · ${plan.site_limit} site(s)`; select.append(option); }
-    label.append(select); subForm.append(label, adminField("Durée accordée en jours", "days", "30", "number"));
-    const grant = document.createElement("button"); grant.type = "submit"; grant.textContent = "Attribuer un abonnement"; grant.disabled = !data.plans.length; subForm.append(grant);
-    subForm.onsubmit = async (event) => { event.preventDefault(); try { const values = formValues(subForm); await api(`/api/admin/users/${user.id}/subscription`, { method: "POST", body: JSON.stringify({ plan_id: values.plan_id, days: Number(values.days) }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
+    label.append(select); subForm.append(label, adminField("Durée accordée en jours", "days", "30", "number"), adminField("Nombre de sites (accès manuel)", "site_limit", String(user.billing.site_limit || 3), "number"));
+    const limit = subForm.elements.namedItem("site_limit"); limit.min = "1"; limit.max = "100";
+    select.onchange = () => { limit.disabled = Boolean(select.value); };
+    const grant = document.createElement("button"); grant.type = "submit"; grant.textContent = "Attribuer l’abonnement"; subForm.append(grant);
+    subForm.onsubmit = async (event) => { event.preventDefault(); grant.disabled = true; try { const values = formValues(subForm); const result = await api(`/api/admin/users/${user.id}/subscription`, { method: "POST", body: JSON.stringify({ plan_id: values.plan_id || null, days: Number(values.days), site_limit: Number(values.site_limit || 3) }) }); state.textContent = `Abonnement actif jusqu’au ${dateLabel(result.current_period_end)}. Actualisez la liste pour voir le nouveau quota.`; grant.textContent = "Abonnement attribué"; } catch (e) { error("adminError", e.message); grant.disabled = false; } };
     panel.append(title, state, trialForm, subForm);
     if (user.verification_required && !user.email_verified) {
       const verified = document.createElement("button"); verified.type = "button"; verified.textContent = "Marquer l’e-mail comme vérifié";
@@ -662,6 +665,16 @@ async function renderCodexQuota() {
   const refresh = document.createElement("button"); refresh.type = "button"; refresh.textContent = "Actualiser"; refresh.onclick = renderCodexQuota;
   box.append(title, refresh);
   try {
+    const current = await api("/api/admin/codex/model");
+    const form = document.createElement("form"); form.className = "admin-form";
+    const label = document.createElement("label"); label.textContent = "Modèle Codex utilisé pour les prochains travaux";
+    const input = document.createElement("input"); input.name = "model"; input.type = "text"; input.maxLength = 80; input.placeholder = "Modèle par défaut du CLI"; input.value = current.model || "";
+    const note = document.createElement("small"); note.textContent = "Laissez vide pour utiliser le modèle par défaut du Codex CLI. Le changement s’applique aux nouvelles tâches.";
+    const save = document.createElement("button"); save.type = "submit"; save.textContent = "Enregistrer le modèle";
+    label.append(input); form.append(label, note, save); box.append(form);
+    form.onsubmit = async (event) => { event.preventDefault(); save.disabled = true; try { const result = await api("/api/admin/codex/model", { method: "PUT", body: JSON.stringify({ model: input.value.trim() || null }) }); input.value = result.model || ""; note.textContent = `Modèle enregistré : ${result.model || "défaut du CLI"}. Il sera utilisé pour les nouvelles tâches.`; } catch (e) { error("adminError", e.message); } finally { save.disabled = false; } };
+  } catch (e) { error("adminError", e.message); }
+  try {
     const data = await api("/api/admin/codex/usage");
     const note = document.createElement("small");
     note.textContent = data.updated_at ? `${data.stale ? "Dernier relevé disponible" : "Mis à jour"} le ${new Date(data.updated_at).toLocaleString("fr-FR")}` : "En attente du premier relevé Codex.";
@@ -700,7 +713,7 @@ async function renderAdminTab() {
           if (!user.deletion_pending) {
             const button = document.createElement("button"); button.type = "button"; button.textContent = "Impersonate"; button.onclick = async () => { try { await api(`/api/admin/users/${user.id}/impersonate`, { method: "POST" }); account = await api("/api/me"); await dashboard(); } catch (e) { error("adminError", e.message); } };
             const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = user.is_disabled ? "Réactiver" : "Suspendre"; toggle.onclick = async () => { try { await api(`/api/admin/users/${user.id}`, { method: "PATCH", body: JSON.stringify({ disabled: !user.is_disabled }) }); await renderAdminTab(); } catch (e) { error("adminError", e.message); } };
-            const access = document.createElement("button"); access.type = "button"; access.textContent = "Accès / essai"; access.onclick = () => adminUserAccess(user);
+            const access = document.createElement("button"); access.type = "button"; access.textContent = "Essai / abonnement"; access.onclick = () => adminUserAccess(user);
             const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Supprimer"; remove.className = "danger-action"; remove.onclick = () => openClientDelete(user);
             actions.append(button, toggle, access, remove);
           }
