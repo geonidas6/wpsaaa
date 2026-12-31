@@ -8,7 +8,7 @@ import sys
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: python3 site_tool.py wp <wp-cli arguments...> | elementor ... | preview", file=sys.stderr)
+        print("Usage: python3 site_tool.py wp <wp-cli arguments...> | elementor ... | media <uploaded-file-name> [title] | preview", file=sys.stderr)
         return 2
     request = {
         "site_id": os.environ["WPSASS_SITE_ID"],

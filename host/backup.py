@@ -84,6 +84,10 @@ def verify_backup(path: Path) -> None:
                 platform_ok = {"manifest.json", "database.sql", "platform.env"}.issubset(names)
                 if not (tenant_ok or platform_ok):
                     raise RuntimeError("Backup contents incomplete")
+                if platform_ok:
+                    manifest = json.load(archive.extractfile("manifest.json"))
+                    if manifest.get("format", 1) >= 2 and "uploads" not in names:
+                        raise RuntimeError("Platform customer files missing")
 
 
 def backup(site_id: str) -> Path:
@@ -220,12 +224,14 @@ def backup_platform() -> Path:
     with tempfile.TemporaryDirectory(dir=work_root) as temporary:
         work = Path(temporary)
         command_to_file(["docker", "exec", "wpsass-db-1", "pg_dump", "-U", "wpsass", "-d", "wpsass", "--no-owner", "--no-acl"], work / "database.sql")
-        (work / "manifest.json").write_text(json.dumps({"component": "platform", "created_at": stamp, "format": 1}))
+        subprocess.run(["docker", "cp", "wpsass-web-1:/app/uploads", str(work / "uploads")], check=True, timeout=600, capture_output=True)
+        (work / "manifest.json").write_text(json.dumps({"component": "platform", "created_at": stamp, "format": 2}))
         archive_path = work / "snapshot.tar.gz"
         with tarfile.open(archive_path, "w:gz") as archive:
             archive.add(work / "manifest.json", arcname="manifest.json")
             archive.add(work / "database.sql", arcname="database.sql")
             archive.add(Path("/etc/wpsass/platform.env"), arcname="platform.env")
+            archive.add(work / "uploads", arcname="uploads")
         temporary_output = work / "encrypted.tmp"
         encrypted_copy(archive_path, temporary_output)
         verify_backup(temporary_output)

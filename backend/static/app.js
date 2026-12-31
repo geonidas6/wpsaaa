@@ -17,6 +17,7 @@ let resetToken = null;
 let pendingCreateKey = null;
 let adminTab = "users";
 let deletingClient = null;
+let draftFiles = [];
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
@@ -43,6 +44,7 @@ async function api(path, options = {}) {
 
 function show(page) {
   pages.forEach((id) => { $(id).hidden = id !== page; });
+  document.body.classList.toggle("studio-mode", page === "studioView");
   $("privateNav").classList.remove("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", "false");
   $("publicNav").hidden = Boolean(account);
   $("privateNav").hidden = !account;
@@ -301,6 +303,8 @@ $("studioBackup").onclick = () => requestBackup(selectedSite, $("studioBackup"))
 
 async function openStudio(id) {
   try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  draftFiles.forEach((item) => item.url && URL.revokeObjectURL(item.url)); draftFiles = []; renderDraftFiles(); error("chatError", "");
+  delete $("chatMessages").dataset.last;
   selections = []; selectingElement = false; selectionBridgeReady = false; selectionBridgeToken = crypto.randomUUID(); renderSelections(); updateSelectionButton();
   setAssistantOpen(false);
   show("studioView"); updateStudio();
@@ -322,6 +326,7 @@ async function refreshSite() {
 function updateStudio() {
   const site = selectedSite;
   $("studioName").textContent = site.name; $("studioStatus").textContent = humanStatus(site.status); $("activityText").textContent = site.stage || humanStatus(site.status);
+  $("activityText").parentElement.hidden = site.status === "published" && !site.active_job;
   const building = site.active_job?.kind === "build" || ["building", "updating"].includes(site.status);
   const checking = site.active_job?.kind === "verify" || site.status === "reviewing";
   const working = building || checking;
@@ -333,9 +338,9 @@ function updateStudio() {
   const saving = site.status === "backing_up";
   $("studioBackup").disabled = !["published", "waiting_for_input", "failed"].includes(site.status);
   $("studioBackup").classList.toggle("is-saving", saving);
-  $("studioBackup").textContent = saving ? "↻ Sauvegarde…" : "↻ Sauvegarder";
+  $("studioBackup").textContent = saving ? "Sauvegarde…" : "Sauvegarder";
   $("showCredentials").hidden = ["reserved", "provisioning"].includes(site.status);
-  $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Assistant · réponse attendue" : "Assistant";
+  $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Atelier · réponse attendue" : "Atelier";
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
   const ready = !["reserved", "provisioning", "stopped", "stopping", "starting", "restoring", "deleting_site"].includes(site.status);
   updateSelectionButton();
@@ -353,7 +358,8 @@ function setAssistantOpen(open) {
   $("chatDrawer").setAttribute("aria-hidden", String(!open));
   $("chatDrawer").inert = !open;
   $("chatBackdrop").hidden = !open;
-  if (open) $("messageText").focus();
+  if (open) $("closeAssistant").focus();
+  else if ($("chatDrawer").contains(document.activeElement)) $("assistantToggle").focus();
 }
 
 async function refreshPreview() {
@@ -377,7 +383,7 @@ function updateSelectionButton() {
   const button = $("selectElement");
   button.disabled = !selectionBridgeReady || selections.length >= 5 || $("siteFrame").hidden;
   button.setAttribute("aria-pressed", String(selectingElement));
-  button.textContent = selectingElement ? "× Annuler" : "◈ Sélectionner";
+  button.textContent = selectingElement ? "Annuler" : "Sélectionner";
   $("selectionNotice").hidden = !selectingElement;
 }
 function setSelecting(enabled) {
@@ -433,6 +439,11 @@ function renderMessages(items) {
     for (const target of msg.targets || []) {
       const detail = document.createElement("div"); detail.className = "sent-selection";
       detail.textContent = `◈ ${target.page} · ${target.instruction}`; row.append(detail);
+    }
+    for (const item of msg.attachments || []) {
+      const file = document.createElement("span"); file.className = "sent-attachment";
+      file.textContent = `↥ ${item.name} · ${Math.max(1, Math.round(item.size / 1024))} Ko`;
+      row.append(file);
     }
     box.append(row);
   }
@@ -510,16 +521,64 @@ $("createForm").addEventListener("submit", async (event) => {
     $("createForm").reset(); openStudio(site.id);
   } catch (e) { error("createError", e.message); } finally { $("createSubmit").disabled = false; }
 });
+
+const MAX_CHAT_FILES = 5;
+const MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024;
+function renderDraftFiles() {
+  const box = $("attachmentDrafts"); box.replaceChildren(); box.hidden = !draftFiles.length;
+  draftFiles.forEach((item, index) => {
+    const chip = document.createElement("div"); chip.className = "attachment-chip";
+    if (item.url) { const image = document.createElement("img"); image.src = item.url; image.alt = ""; chip.append(image); }
+    const name = document.createElement("span"); name.textContent = `${item.file.name} · ${Math.max(1, Math.round(item.file.size / 1024))} Ko`;
+    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "×"; remove.setAttribute("aria-label", `Retirer ${item.file.name}`);
+    remove.onclick = () => { if (item.url) URL.revokeObjectURL(item.url); draftFiles.splice(index, 1); renderDraftFiles(); };
+    chip.append(name, remove); box.append(chip);
+  });
+}
+function addDraftFiles(files) {
+  error("chatError", "");
+  for (const file of files) {
+    if (draftFiles.length >= MAX_CHAT_FILES) { error("chatError", "Cinq fichiers maximum par message."); break; }
+    if (file.size > MAX_CHAT_FILE_BYTES) { error("chatError", `${file.name} dépasse 20 Mo.`); continue; }
+    if (!/\.(png|jpe?g|webp|gif|avif|svg|pdf|docx?|odt|rtf|txt|md|csv|xlsx?|pptx?)$/i.test(file.name)) { error("chatError", `Format non accepté : ${file.name}.`); continue; }
+    if (draftFiles.some((item) => item.file.name === file.name && item.file.size === file.size)) continue;
+    draftFiles.push({ file, url: /\.(png|jpe?g|webp|gif|avif)$/i.test(file.name) ? URL.createObjectURL(file) : null });
+  }
+  renderDraftFiles();
+}
+$("attachFile").onclick = () => $("chatFileInput").click();
+$("chatFileInput").onchange = () => { addDraftFiles(Array.from($("chatFileInput").files)); $("chatFileInput").value = ""; };
+$("messageForm").addEventListener("dragover", (event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; });
+$("messageForm").addEventListener("drop", (event) => { event.preventDefault(); addDraftFiles(Array.from(event.dataTransfer.files)); });
+async function uploadChatFile(siteId, file) {
+  const body = new FormData(); body.append("file", file, file.name);
+  const response = await fetch(`/api/sites/${siteId}/uploads`, { method: "POST", credentials: "same-origin", body });
+  if (!response.ok) {
+    let detail = `Envoi impossible (${response.status})`;
+    try { const data = await response.json(); if (typeof data.detail === "string") detail = data.detail; } catch {}
+    throw new Error(detail);
+  }
+  return response.json();
+}
 $("messageForm").addEventListener("submit", async (event) => {
-  event.preventDefault(); if (!selectedSite || (!$("messageText").value.trim() && !selections.length)) return;
+  event.preventDefault(); if (!selectedSite || (!$("messageText").value.trim() && !selections.length && !draftFiles.length)) return;
   const missingInstruction = selections.findIndex((item) => !item.instruction.trim());
   if (missingInstruction !== -1) { $("selectionDrafts").querySelectorAll(".selection-card textarea")[missingInstruction]?.focus(); alert("Décrivez le changement souhaité pour chaque élément sélectionné."); return; }
-  const content = $("messageText").value.trim() || "Modifie les éléments sélectionnés selon mes annotations.";
+  const content = $("messageText").value.trim() || (draftFiles.length ? "Utilise les fichiers joints pour améliorer mon site et indique ce que tu as intégré." : "Modifie les éléments sélectionnés selon mes annotations.");
   const targets = selections.map((item) => ({ ...item, instruction: item.instruction.trim() }));
+  const pending = [...draftFiles]; const siteId = selectedSite.id;
+  const submit = $("messageSubmit"); submit.disabled = true; error("chatError", "");
   try {
-    await api(`/api/sites/${selectedSite.id}/messages`, { method: "POST", body: JSON.stringify({ content, targets }) });
-    $("messageText").value = ""; selections = []; renderSelections(); sendSelectionBridge("wpsass:markers", { targets: [] }); updateSelectionButton(); refreshSite();
-  } catch (e) { alert(e.message); }
+    const attachments = [];
+    for (let index = 0; index < pending.length; index++) {
+      submit.textContent = `Envoi ${index + 1}/${pending.length}…`;
+      const uploaded = await uploadChatFile(siteId, pending[index].file); attachments.push(uploaded.id);
+    }
+    submit.textContent = "Transmission…";
+    await api(`/api/sites/${siteId}/messages`, { method: "POST", body: JSON.stringify({ content, targets, attachments }) });
+    $("messageText").value = ""; draftFiles.forEach((item) => item.url && URL.revokeObjectURL(item.url)); draftFiles = []; renderDraftFiles(); selections = []; renderSelections(); sendSelectionBridge("wpsass:markers", { targets: [] }); updateSelectionButton(); refreshSite();
+  } catch (e) { error("chatError", e.message); }
+  finally { submit.disabled = false; submit.textContent = "Envoyer"; }
 });
 $("refreshPreview").onclick = refreshPreview;
 $("retrySite").onclick = async () => { if (!selectedSite) return; try { selectedSite = await api(`/api/sites/${selectedSite.id}/retry`, { method: "POST" }); updateStudio(); } catch (e) { alert(e.message); } };

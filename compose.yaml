@@ -5,6 +5,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - uploads:/app/uploads
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -49,6 +51,7 @@ services:
       - default
 volumes:
   database: {}
+  uploads: {}
 networks:
   default: {}
   proxy:

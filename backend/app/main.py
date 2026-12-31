@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 import unicodedata
+import mimetypes
 from urllib.parse import urlsplit
 import uuid
 from contextlib import asynccontextmanager
@@ -20,8 +21,8 @@ from typing import Annotated
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import httpx
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import Cookie, Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, select, func, text as sql_text
@@ -35,6 +36,10 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://wpsass.it-sefako.com").rstrip
 PROVISIONER_TOKEN = os.environ.get("PROVISIONER_TOKEN", "")
 SESSION_DAYS = 30
 MAX_TOTAL_SITES = int(os.environ.get("MAX_TOTAL_SITES", "3"))
+UPLOAD_DIR = Path(os.environ.get("WPSASS_UPLOAD_DIR", "/app/uploads"))
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+ALLOWED_UPLOAD_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg",
+    ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".csv", ".xls", ".xlsx", ".ppt", ".pptx"}
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -211,6 +216,18 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
     context: Mapped[str] = mapped_column(Text, default="[]")
+    attachments_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Attachment(Base):
+    __tablename__ = "attachments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(180))
+    mime: Mapped[str] = mapped_column(String(120))
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -371,6 +388,7 @@ class PreviewSelection(BaseModel):
 class MessageIn(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
     targets: list[PreviewSelection] = Field(default_factory=list, max_length=5)
+    attachments: list[str] = Field(default_factory=list, max_length=5)
 
 
 class JobResult(BaseModel):
@@ -615,6 +633,7 @@ async def lifespan(_: FastAPI):
         await conn.execute(sql_text("INSERT INTO smtp_settings (id, enabled, port, tls_mode) VALUES (1, false, 587, 'starttls') ON CONFLICT (id) DO NOTHING"))
         await conn.execute(sql_text("ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS impersonated_user_id varchar(36)"))
         await conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS context text NOT NULL DEFAULT '[]'"))
+        await conn.execute(sql_text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments_json text NOT NULL DEFAULT '[]'"))
         await conn.execute(sql_text("UPDATE jobs SET lease_until = now() - interval '1 second' WHERE status = 'running' AND lease_until IS NULL"))
     yield
     await engine.dispose()
@@ -627,6 +646,10 @@ app.mount("/static", StaticFiles(directory=static_path), name="static")
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    if request.method == "POST" and re.fullmatch(r"/api/sites/[^/]+/uploads", request.url.path):
+        declared_size = request.headers.get("content-length", "")
+        if declared_size.isdecimal() and int(declared_size) > MAX_UPLOAD_BYTES + 1024 * 1024:
+            return Response(content=json.dumps({"detail": "Fichier trop volumineux (20 Mo maximum)"}), status_code=413, media_type="application/json")
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -1133,7 +1156,54 @@ async def site_preview_ticket(site_id: str, request: Request, user: Annotated[Us
 async def messages(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     await owned_site(site_id, user, session)
     rows = (await session.scalars(select(Message).where(Message.site_id == site_id).order_by(Message.created_at, Message.id).limit(200))).all()
-    return [{"id": x.id, "role": x.role, "content": x.content, "targets": json.loads(x.context or "[]"), "created_at": x.created_at.isoformat()} for x in rows]
+    ids = {aid for row in rows for aid in json.loads(row.attachments_json or "[]")}
+    files = {item.id: item for item in (await session.scalars(select(Attachment).where(Attachment.site_id == site_id, Attachment.id.in_(ids)))).all()} if ids else {}
+    return [{"id": x.id, "role": x.role, "content": x.content, "targets": json.loads(x.context or "[]"),
+             "attachments": [{"id": aid, "name": files[aid].filename, "size": files[aid].size_bytes, "mime": files[aid].mime} for aid in json.loads(x.attachments_json or "[]") if aid in files],
+             "created_at": x.created_at.isoformat()} for x in rows]
+
+
+@app.post("/api/sites/{site_id}/uploads", status_code=201)
+async def upload_site_file(site_id: str, request: Request, file: Annotated[UploadFile, File()], user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    check_origin(request)
+    await owned_site(site_id, user, session)
+    if user.verification_required and not user.email_verified_at:
+        raise HTTPException(403, "Vérifiez votre adresse e-mail pour continuer")
+    if not (await entitlement(user, session))["active"]:
+        raise HTTPException(402, "Votre essai est terminé. Choisissez un abonnement pour envoyer des fichiers")
+    raw_name = (file.filename or "").replace("\\", "/").split("/")[-1]
+    suffix = Path(raw_name).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(415, "Format non accepté. Utilisez une image, un PDF, un document Word, un tableur ou un fichier texte")
+    filename = re.sub(r"[\x00-\x1f\x7f]", "", raw_name).strip()[:180]
+    if not filename:
+        raise HTTPException(422, "Nom de fichier invalide")
+    count, total = (await session.execute(select(func.count(Attachment.id), func.coalesce(func.sum(Attachment.size_bytes), 0)).where(Attachment.site_id == site_id))).one()
+    if count >= 100 or total >= 250 * 1024 * 1024:
+        raise HTTPException(413, "Espace de fichiers atteint pour ce site")
+    attachment_id = uid()
+    destination = UPLOAD_DIR / attachment_id
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        with destination.open("xb") as output:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES or total + size > 250 * 1024 * 1024:
+                    raise HTTPException(413, "Fichier trop volumineux (20 Mo maximum)")
+                output.write(chunk)
+                digest.update(chunk)
+        if not size:
+            raise HTTPException(422, "Le fichier est vide")
+        mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        session.add(Attachment(id=attachment_id, site_id=site_id, filename=filename, mime=mime, size_bytes=size, sha256=digest.hexdigest()))
+        await session.commit()
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+    return {"id": attachment_id, "name": filename, "mime": mime, "size": size}
 
 
 @app.post("/api/sites/{site_id}/messages")
@@ -1151,8 +1221,14 @@ async def add_message(site_id: str, data: MessageIn, request: Request, user: Ann
     queued = await session.scalar(select(func.count(Job.id)).where(Job.site_id == site.id, Job.kind == "build", Job.status == "pending"))
     if queued >= 10:
         raise HTTPException(429, "Trop de demandes en attente pour ce site")
+    if len(set(data.attachments)) != len(data.attachments):
+        raise HTTPException(422, "Un fichier est joint plusieurs fois")
+    attachments = (await session.scalars(select(Attachment).where(Attachment.site_id == site.id, Attachment.id.in_(data.attachments)))).all() if data.attachments else []
+    if len(attachments) != len(data.attachments):
+        raise HTTPException(422, "Un fichier joint n'appartient pas à ce site")
     msg = Message(id=uid(), site_id=site.id, role="user", content=data.content.strip(),
-                  context=json.dumps([target.model_dump() for target in data.targets], ensure_ascii=False))
+                  context=json.dumps([target.model_dump() for target in data.targets], ensure_ascii=False),
+                  attachments_json=json.dumps(data.attachments))
     session.add(msg)
     session.add(Job(site_id=site.id, kind="build", payload=json.dumps({"message_id": msg.id})))
     session.add(Event(site_id=site.id, kind="message", text="Demande reçue"))
@@ -1184,6 +1260,10 @@ async def purge_user_data(user: User, session: AsyncSession) -> None:
 
 
 async def purge_site_data(site: Site, session: AsyncSession) -> None:
+    attachments = (await session.scalars(select(Attachment).where(Attachment.site_id == site.id))).all()
+    for item in attachments:
+        (UPLOAD_DIR / item.id).unlink(missing_ok=True)
+    await session.execute(delete(Attachment).where(Attachment.site_id == site.id))
     await session.execute(delete(BackupRecord).where(BackupRecord.site_id == site.id))
     await session.execute(delete(Message).where(Message.site_id == site.id))
     await session.execute(delete(Event).where(Event.site_id == site.id))
@@ -1314,6 +1394,17 @@ async def events(site_id: str, request: Request, user: Annotated[User, Depends(c
 def provisioner_auth(x_provisioner_token: str | None = Header(default=None)):
     if not x_provisioner_token or not hmac.compare_digest(x_provisioner_token, PROVISIONER_TOKEN):
         raise HTTPException(403, "Accès refusé")
+
+
+@app.get("/internal/uploads/{attachment_id}")
+async def internal_upload(attachment_id: str, site_id: str, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    item = await session.get(Attachment, attachment_id)
+    if not item or item.site_id != site_id:
+        raise HTTPException(404, "Fichier introuvable")
+    path = UPLOAD_DIR / item.id
+    if not path.is_file():
+        raise HTTPException(404, "Fichier absent")
+    return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/internal/codex/usage")
@@ -1489,6 +1580,10 @@ async def claim(_: Annotated[None, Depends(provisioner_auth)], session: Annotate
             message = await session.get(Message, payload["message_id"])
             payload["message"] = message.content if message and message.site_id == site.id else ""
             payload["message_targets"] = json.loads(message.context or "[]") if message and message.site_id == site.id else []
+            attachment_ids = json.loads(message.attachments_json or "[]") if message and message.site_id == site.id else []
+            attached = (await session.scalars(select(Attachment).where(Attachment.site_id == site.id, Attachment.id.in_(attachment_ids)))).all() if attachment_ids else []
+            payload["message_attachments"] = [{"id": item.id, "name": item.filename, "mime": item.mime,
+                "size": item.size_bytes, "sha256": item.sha256} for item in attached]
         codex_settings = await session.get(CodexSettings, 1)
         return {"id": row.id, "kind": row.kind, "site": site_json(site), "owner_email": owner.email, "reference_url": site.reference_url, "payload": payload, "thread_id": site.codex_thread_id,
                 "codex_model": codex_settings.model if codex_settings else None}
