@@ -19,15 +19,25 @@ Wpsass doit donner l'impression d'un atelier de création sérieux : calme, lisi
 
 Utiliser une police sans empattement lisible pour l'interface et une échelle cohérente (12, 14, 16, 20, 28, 40 px selon le contexte). Largeur de lecture des textes limitée ; espaces sur une grille de 4 px, avec unités usuelles 8/12/16/24/32. Coins de 10 à 16 px, ombres discrètes et bordures nettes. Les illustrations marketing éventuelles doivent montrer de vrais écrans ou résultats autorisés, pas de faux témoignages ni de captures de sites clients sans accord.
 
+## Standard des sites créés pour les clients
+
+La direction artistique de chaque WordPress part de sa marque, de son public et de son objectif. Un style classique, sobre ou ludique peut être remarquable sans reprendre la même composition sur tous les sites. L'agent construit un système cohérent de typographie, couleurs, espaces, images, composants et variantes mobiles, puis soigne aussi les pages intérieures, le menu, les boutons, les formulaires et le pied de page. Les widgets Elementor natifs restent modifiables individuellement.
+
+Le brief du client est un point de départ. L'agent ajoute de lui-même les pages, sections, appels à l'action, microtextes et détails d'accessibilité qui servent réellement le parcours du visiteur. Une petite modification après publication conserve la direction et les contenus existants. L'initiative ne permet pas d'inventer coordonnées, prix, certifications, témoignages ou résultats, ni d'activer une fonction non demandée qui entraîne un coût externe.
+
+La qualité du contenu compte autant que l'apparence : titres précis, bénéfices compréhensibles, texte naturel, orthographe, cohérence du ton et informations vérifiables. Écarter les espaces vides sans intention, les sections répétées, les images de remplacement et le texte générique. Les animations apportent du relief par des transitions et interactions adaptées au style ; elles ne simulent pas une action métier, restent légères sur mobile et respectent `prefers-reduced-motion`.
+
+Avant livraison, l'agent inspecte le site réel dans Chromium, critique le rendu et les textes, corrige les défauts, puis vérifie à nouveau. Pour une création ou une refonte, les pages importantes sont contrôlées en grand écran, à 390 px et à 320 px ; pour une modification ciblée, au moins la page touchée et les éléments partagés concernés. Le rapport de livraison nomme les pages et tailles réellement inspectées, les défauts corrigés et les fonctions testées.
+
 ## Composition des écrans
 
 **Accueil public.** En-tête léger, phrase de valeur concrète, bouton « Créer mon site », aperçu d'un véritable atelier et trois bénéfices vérifiables. Puis fonctionnement en trois moments : décrire, voir, ajuster. La page précise que le site est WordPress et reste éditable. Le prix n'apparaît qu'après décision commerciale.
 
 **Création.** Une carte centrale étroite avec les quatre champs. Le nom révèle l'adresse prévue ; la description donne un exemple utile, sans enfermer le client dans un type de site. La référence est annoncée comme facultative. Aucune page de questionnaire interminable, aucun choix technique Elementor/WooCommerce imposé au client.
 
-**Atelier sur grand écran.** Barre supérieure : retour, nom, domaine, état, ouvrir WordPress. Sous cette barre, une zone d'aperçu d'environ deux tiers de la largeur et une colonne de conversation d'environ un tiers. Au-dessus de l'aperçu : page affichée, ordinateur/mobile, actualiser et date de la dernière vraie mise à jour. Sous l'aperçu : progression courte avec actions observables. La conversation garde le champ de message visible, le bouton micro et les questions en attente. L'aperçu est un navigateur du site réel, pas une maquette statique.
+**Atelier sur grand écran.** L'aperçu du vrai site WordPress occupe tout le viewport. Les commandes flottantes restent compactes ; le tiroir latéral rassemble la conversation, la navigation et les actions du site. L'utilisateur parcourt le site, sélectionne un élément et ouvre le tiroir pour demander une modification. La progression montre des actions réellement commencées.
 
-**Atelier sur téléphone.** Barre supérieure compacte, commutateur « Site » / « Discussion », aperçu plein écran disponible sans minuscule iframe côte à côte. Le champ de message et le micro restent accessibles dans la vue Discussion. Les questions ne masquent jamais durablement l'aperçu.
+**Atelier sur téléphone.** L'aperçu reste en plein écran ; le tiroir devient une feuille ouvrable et refermable. Le champ de message, les fichiers et le micro restent accessibles dans cette feuille. Les questions ne masquent jamais durablement l'aperçu.
 
 **Tableau de bord.** Grille de cartes de sites avec vignette réelle, nom, URL, état, dernière activité et action « Continuer ». Le site qui attend une réponse remonte en premier. État vide : une seule invitation à créer un site, avec exemple de description.
 

@@ -33,6 +33,8 @@ La recette porte sur la plateforme et sur de vrais sites WordPress isolés. Les 
 
 Pour chaque type de site représentatif, inspecter l'accueil, une page intérieure, le menu, les formulaires et les pages système dans un navigateur. Vérifier ordinateur et viewports mobiles réels ou émulés à 320, 393, 412 et 768 px : débordement horizontal, lisibilité, CTA, menu, images, contrastes, clavier et messages d'erreur. Examiner plusieurs captures du site final, pas seulement des métriques automatiques. Corriger la hiérarchie, les espacements, les images ou le texte qui donnent un rendu générique ou inachevé.
 
+La revue examine aussi ce que le client n'a pas détaillé : pages et sections utiles au public, clarté des titres, cohérence du ton, absence de texte générique ou de faits inventés, finitions des pages intérieures et fonctionnement des liens. Vérifier que les animations donnent du relief sans gêner la lecture, restent fluides sur mobile et se réduisent avec `prefers-reduced-motion`. Pour une demande ciblée, vérifier la zone modifiée et ses composants partagés sans exiger une refonte involontaire du site. Le rapport `checks` doit nommer les pages, tailles, corrections et fonctions réellement contrôlées.
+
 Le contrôle de publication compare la révision attendue avec la page HTTPS et ses assets sans cache. Tester aussi la visite d'un navigateur qui a déjà reçu les anciens CSS/JS ; des URLs d'assets versionnées doivent porter les changements. L'agent ne déclare « terminé » que lorsque la version du site réellement servie correspond à celle vérifiée.
 
 ## Sécurité et limites
