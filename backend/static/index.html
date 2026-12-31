@@ -3,27 +3,75 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f6f7f3">
-  <title>Wpsass — votre site, créé avec vous</title>
+  <meta name="theme-color" content="#0b2224">
+  <meta name="description" content="Créez un vrai site WordPress avec l’IA. Décrivez votre projet, suivez sa création en direct et ajustez chaque détail dans votre studio Wpsass.">
+  <title>Wpsass — Un site à la hauteur de votre ambition</title>
+  <link rel="preload" as="image" href="/static/studio-demo.webp">
   <link rel="stylesheet" href="/static/app.css?v=__ASSET_VERSION__">
+  <link rel="stylesheet" href="/static/landing.css?v=__ASSET_VERSION__">
   <script defer src="/static/app.js?v=__ASSET_VERSION__"></script>
 </head>
-<body>
+<body class="landing-mode">
   <header class="topbar">
     <a class="brand" href="/" aria-label="Wpsass, accueil"><span class="brandmark">W</span><span>Wpsass<span class="branddot">.</span></span></a>
-    <nav id="publicNav"><a href="#fonctionnement">Comment ça marche</a><button type="button" class="linkbutton" data-action="auth">Connexion</button><button type="button" class="button small" data-action="start">Créer mon site <span aria-hidden="true">↗</span></button></nav>
+    <nav id="publicNav" aria-label="Navigation principale"><a href="#fonctionnement">Comment ça marche</a><a href="#possibilites">Possibilités</a><a href="#questions">Questions</a><button type="button" class="linkbutton" data-action="auth">Connexion</button><button type="button" class="button small" data-action="start"><span class="cta-long">Créer mon site</span><span class="cta-short">Créer</span></button></nav>
     <nav id="privateNav" hidden><button id="accountMenuButton" type="button" aria-expanded="false" aria-controls="accountMenuPanel">Compte</button><div id="accountMenuPanel"><span id="accountEmail"></span><button id="adminNav" type="button" class="linkbutton" data-action="admin" hidden>Administration</button><button type="button" class="linkbutton" data-action="dashboard">Mes sites</button><button type="button" class="linkbutton" data-action="billing">Abonnement</button><button type="button" class="linkbutton" data-action="profile">Mon profil</button><button type="button" class="linkbutton" data-action="logout">Déconnexion</button></div></nav>
   </header>
   <div id="impersonationBar" class="impersonation-bar" hidden><span id="impersonationText"></span><button id="stopImpersonation" type="button">Quitter l’impersonation</button></div>
 
   <main>
-    <section id="landing" class="page">
-      <div class="hero">
-        <div class="hero-copy"><span class="eyebrow"><span class="pulse"></span> Votre studio web personnel</span><h1>Votre idée mérite<br><em>un vrai beau site.</em></h1><p>Décrivez votre activité. Regardez votre site WordPress prendre forme. Changez ce que vous voulez, quand vous voulez.</p><div class="hero-actions"><button class="button" data-action="start">Créer mon site <span aria-hidden="true">↗</span></button><span>WordPress · Elementor · Votre style</span></div></div>
-        <div class="hero-preview" aria-label="Aperçu de l'atelier Wpsass"><div class="preview-head"><span class="dots">● ● ●</span><span>Votre site prend forme</span><span class="live">● En direct</span></div><div class="sample-site"><div class="sample-menu">ATELIER AURA <span>Accueil&nbsp;&nbsp; Notre histoire&nbsp;&nbsp; Contact</span></div><div class="sample-main"><span class="sample-tag">Une présence qui vous ressemble</span><strong>Des idées qui<br>prennent vie<span>.</span></strong><p>Un exemple de direction visuelle conçue pour votre activité.</p><span class="sample-cta">Découvrir notre univers ↗</span></div><div class="sample-shape"></div></div><div class="preview-footer"><span class="check">✓</span> Mise en page mobile vérifiée <span>À l'instant</span></div></div>
+    <section id="landing" class="page landing">
+      <div class="landing-hero">
+        <div class="hero-orb hero-orb-one" aria-hidden="true"></div><div class="hero-orb hero-orb-two" aria-hidden="true"></div>
+        <div class="landing-hero-inner">
+          <div class="landing-hero-copy" data-reveal>
+            <span class="landing-kicker"><span class="kicker-mark" aria-hidden="true"></span> Votre studio de création web</span>
+            <h1>Un site à la hauteur de votre <em>ambition.</em></h1>
+            <p class="hero-lead">Décrivez votre projet. L’IA construit un vrai site WordPress sous vos yeux. Vous ajustez chaque détail jusqu’à ce qu’il vous ressemble.</p>
+            <div class="landing-actions"><button class="landing-primary" type="button" data-action="start">Créer mon site</button><a class="landing-secondary" href="#fonctionnement">Voir comment ça marche <span aria-hidden="true">↓</span></a></div>
+            <div class="hero-proof"><span><i aria-hidden="true"></i> WordPress réel</span><span><i aria-hidden="true"></i> Elementor modifiable</span><span><i aria-hidden="true"></i> Vous gardez la main</span></div>
+          </div>
+          <div class="hero-stage" data-reveal role="img" aria-label="Illustration de l’atelier et d’un exemple de site">
+            <div class="stage-halo" aria-hidden="true"></div>
+            <div class="stage-float stage-float-top"><span class="float-symbol float-spark" aria-hidden="true"></span><span><strong>Votre identité, votre style</strong><small>Une création qui part de votre projet</small></span></div>
+            <div class="demo-browser">
+              <div class="demo-browser-top"><span class="browser-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>Exemple de site</span><span class="browser-view">Aperçu</span></div>
+              <div class="demo-page"><div class="demo-page-overlay"></div><div class="demo-page-nav"><strong>FORMA<span>.</span></strong><span>Le studio&nbsp;&nbsp; Projets&nbsp;&nbsp; Contact</span></div><div class="demo-page-copy"><span>STUDIO D’INTÉRIEUR</span><strong>Des espaces<br>qui inspirent.</strong><p>Des lieux pensés pour vivre pleinement.</p><span class="demo-page-button">Découvrir le studio</span></div></div>
+              <div class="demo-browser-foot"><span class="foot-dot" aria-hidden="true"></span> Un site WordPress que vous pourrez modifier <span class="foot-elementor">Elementor</span></div>
+            </div>
+            <div class="stage-float stage-float-bottom"><span class="float-symbol float-chat" aria-hidden="true">+</span><span><strong>Une idée de changement ?</strong><small>Demandez-la dans votre atelier.</small></span></div>
+            <span class="demo-caption">Visuel de démonstration · Chaque site reçoit sa propre direction</span>
+          </div>
+        </div>
+        <a class="hero-scroll" href="#fonctionnement">Découvrir Wpsass <span aria-hidden="true">↓</span></a>
       </div>
-      <section id="fonctionnement" class="how"><div class="section-intro"><span class="eyebrow">Simple à démarrer</span><h2>De l’idée au site, <em>ensemble.</em></h2></div><div class="steps"><article><span>01</span><h3>Racontez votre projet</h3><p>Un nom et quelques phrases suffisent. Ajoutez un site de référence si vous le souhaitez.</p></article><article><span>02</span><h3>Voyez-le se créer</h3><p>Suivez les changements réels dans un grand aperçu. L’IA construit directement sur WordPress.</p></article><article><span>03</span><h3>Ajustez librement</h3><p>Demandez une autre couleur, une page ou une boutique. Votre site évolue dans la même conversation.</p></article></div></section>
-      <section class="bottom-cta"><h2>On crée le vôtre ?</h2><p>Votre site sera à vous, modifiable aussi depuis WordPress.</p><button class="button light" data-action="start">Commencer maintenant ↗</button></section>
+
+      <div class="landing-principles" aria-label="Les trois gestes de Wpsass"><span>Imaginez <b>01</b></span><span class="principle-star" aria-hidden="true"></span><span>Regardez naître <b>02</b></span><span class="principle-star" aria-hidden="true"></span><span>Façonnez <b>03</b></span></div>
+
+      <section id="fonctionnement" class="landing-section journey-section">
+        <div class="landing-section-head" data-reveal><span class="section-index">01 / Le parcours</span><h2>Quelques mots suffisent <em>pour commencer.</em></h2><p>Vous nous dites ce que vous imaginez. Wpsass s’occupe de la construction, et vous restez aux commandes à chaque étape.</p></div>
+        <div class="journey-grid">
+          <article class="journey-card" data-reveal><span class="journey-number">01</span><div class="journey-visual form-visual" aria-hidden="true"><span class="form-visual-label">Votre projet</span><span class="form-visual-line line-one"></span><span class="form-visual-line line-two"></span><span class="form-visual-line line-three"></span><span class="form-visual-cursor"></span></div><h3>Racontez votre idée</h3><p>Un nom, quelques phrases, éventuellement un site de référence. Le formulaire reste court, quelle que soit votre activité.</p></article>
+          <article class="journey-card" data-reveal><span class="journey-number">02</span><div class="journey-visual browser-visual" aria-hidden="true"><div class="mini-browser"><span></span><div><i></i><i></i><i></i></div></div><span class="visual-glint"></span></div><h3>Voyez le vrai site évoluer</h3><p>L’IA travaille dans WordPress. L’aperçu se met à jour, les actions sont visibles et vous pouvez parcourir le site pendant sa création.</p></article>
+          <article class="journey-card" data-reveal><span class="journey-number">03</span><div class="journey-visual chat-visual" aria-hidden="true"><span>« Plus chaleureux »</span><span>La couleur évolue.</span><i></i></div><h3>Ajustez à votre rythme</h3><p>Changez un texte, une couleur, une page ou une fonction dans la même conversation. L’assistant reprend votre site, sans repartir de zéro.</p></article>
+        </div>
+      </section>
+
+      <section id="possibilites" class="landing-section possibilities-section">
+        <div class="possibilities-intro" data-reveal><span class="section-index">02 / Votre liberté</span><h2>Bien plus qu’une <em>jolie maquette.</em></h2><p>Un site concret, que vous pouvez faire grandir après sa mise en ligne.</p><button class="text-link" type="button" data-action="start">Je lance mon projet</button></div>
+        <div class="possibilities-grid">
+          <article class="possibility possibility-main" data-reveal><span class="possibility-icon" aria-hidden="true">W</span><h3>Votre WordPress.<br>Votre liberté.</h3><p>Vos pages de contenu sont construites avec Elementor gratuit. Ouvrez l’administration WordPress et reprenez vous-même la main quand vous le voulez.</p><div class="possibility-lines" aria-hidden="true"><i></i><i></i><i></i></div></article>
+          <article class="possibility possibility-commerce" data-reveal><span class="possibility-label">Pour vos projets ambitieux</span><h3>Une boutique, si vous en avez besoin.</h3><p>L’assistant peut installer WooCommerce et préparer les fonctions réelles. Il vous demande les informations indispensables pour la vente et le paiement.</p></article>
+          <article class="possibility possibility-files" data-reveal><span class="possibility-label">Votre matière première</span><h3>Ajoutez vos contenus.</h3><p>Logo, photos, document Word ou cahier des charges : partagez vos fichiers dans la conversation pour guider la création.</p><div class="file-stacks" aria-hidden="true"><span>IMG</span><span>DOC</span><span>PDF</span></div></article>
+          <article class="possibility possibility-backup" data-reveal><span class="possibility-label">L’esprit tranquille</span><h3>Gardez vos versions.</h3><p>Créez des sauvegardes, consultez l’historique de votre site et restaurez une version depuis votre espace.</p><div class="backup-rings" aria-hidden="true"><i></i><i></i><i></i></div></article>
+        </div>
+      </section>
+
+      <section class="landing-studio-section"><div class="landing-studio-inner"><div data-reveal><span class="section-index">03 / Le studio</span><h2>Le site en grand.<br><em>Vos idées tout près.</em></h2><p>Parcourez l’aperçu sur tout l’écran. Sélectionnez un élément à modifier, ouvrez le tiroir de l’assistant, envoyez votre demande et suivez le travail en cours.</p><ul><li>Un aperçu ordinateur et mobile</li><li>Une conversation qui garde le contexte</li><li>Un accès direct à WordPress</li></ul></div><div class="studio-illustration" data-reveal role="img" aria-label="Illustration du studio Wpsass"><div class="illustration-site"><span class="illustration-brand">FORMA.</span><strong>Imaginez<br>autrement.</strong></div><div class="illustration-toolbar">Atelier <span>Ordinateur &nbsp; Mobile</span></div><div class="illustration-drawer"><span>Votre assistant</span><p>Que souhaitez-vous changer sur cette page ?</p><div>Écrivez votre demande…</div></div></div></div></section>
+
+      <section id="questions" class="landing-section faq-section"><div class="faq-intro" data-reveal><span class="section-index">04 / Bon à savoir</span><h2>Vous avez des questions ?</h2><p>Les réponses avant de vous lancer.</p></div><div class="faq-list" data-reveal><details><summary>Est-ce vraiment un site WordPress ?</summary><p>Oui. Votre site dispose de son propre WordPress. Les pages de contenu sont créées avec Elementor gratuit et restent modifiables depuis l’administration.</p></details><details><summary>Dois-je savoir utiliser Elementor ?</summary><p>Non. Décrivez vos souhaits à l’assistant dans le studio. Si vous préférez intervenir vous-même, l’accès à WordPress reste disponible.</p></details><details><summary>Puis-je envoyer mon logo et mon cahier des charges ?</summary><p>Oui. Joignez vos images, documents Word, PDF ou autres fichiers pris en charge dans la conversation. L’assistant peut s’en servir pour préparer le site et importer les médias utiles dans WordPress.</p></details><details><summary>Et si je veux vendre en ligne ?</summary><p>L’assistant peut installer WooCommerce et préparer une vraie boutique. Il vous demandera les produits, prix, modalités de livraison et paramètres de paiement nécessaires avant d’annoncer ces fonctions comme opérationnelles.</p></details></div></section>
+
+      <section class="landing-final"><div class="final-glow" aria-hidden="true"></div><span class="section-index">C’est à vous de jouer</span><h2>Votre prochain site commence <em>par une phrase.</em></h2><p>Racontez-nous votre idée. Regardez-la prendre forme.</p><button class="landing-primary landing-primary-light" type="button" data-action="start">Créer mon site</button><small>Essai gratuit, puis abonnement selon l’offre choisie.</small></section>
     </section>
 
     <section id="authView" class="page center-page" hidden><div class="form-card"><span class="eyebrow">Bienvenue dans votre studio</span><h1 id="authTitle">Créer un compte</h1><p id="authLead">Votre espace pour créer et faire évoluer vos sites.</p><form id="authForm"><label id="authEmailLabel">Adresse e-mail<input id="authEmail" type="email" autocomplete="email" required></label><label id="authPasswordLabel">Mot de passe<input id="authPassword" type="password" autocomplete="new-password" minlength="12" required><small>12 caractères minimum.</small></label><p class="error" id="authError" role="alert" hidden></p><button class="button full" type="submit" id="authSubmit">Créer mon compte</button></form><button id="authHelp" class="linkbutton auth-help" type="button" hidden>Mot de passe oublié ?</button><p class="switch-auth" id="authSwitch"></p></div></section>

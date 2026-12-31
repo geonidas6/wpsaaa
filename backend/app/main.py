@@ -641,6 +641,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Wpsass", lifespan=lifespan)
 static_path = Path(__file__).parent.parent / "static"
+mimetypes.add_type("image/webp", ".webp")
 app.mount("/static", StaticFiles(directory=static_path), name="static")
 
 
@@ -720,7 +721,7 @@ async def health(session: Annotated[AsyncSession, Depends(db)]):
 
 @app.get("/")
 async def index():
-    asset_hash = hashlib.sha256((static_path / "app.css").read_bytes() + (static_path / "app.js").read_bytes()).hexdigest()[:12]
+    asset_hash = hashlib.sha256(b"".join((static_path / name).read_bytes() for name in ("app.css", "landing.css", "app.js"))).hexdigest()[:12]
     html = (static_path / "index.html").read_text().replace("__ASSET_VERSION__", asset_hash)
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 

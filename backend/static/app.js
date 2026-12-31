@@ -45,6 +45,7 @@ async function api(path, options = {}) {
 function show(page) {
   pages.forEach((id) => { $(id).hidden = id !== page; });
   document.body.classList.toggle("studio-mode", page === "studioView");
+  document.body.classList.toggle("landing-mode", page === "landing");
   $("privateNav").classList.remove("menu-open"); $("accountMenuButton").setAttribute("aria-expanded", "false");
   $("publicNav").hidden = Boolean(account);
   $("privateNav").hidden = !account;
@@ -56,6 +57,18 @@ function show(page) {
   if (page !== "siteManageView") { clearInterval(manageTimer); manageTimer = null; }
   window.scrollTo({ top: 0 });
 }
+
+function setupLandingMotion() {
+  if (!("IntersectionObserver" in window) || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  document.body.classList.add("landing-motion");
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (entry.isIntersecting) { entry.target.classList.add("is-visible"); observer.unobserve(entry.target); }
+    });
+  }, { threshold: 0.1, rootMargin: "0px 0px -25px 0px" });
+  document.querySelectorAll("#landing [data-reveal]").forEach((element) => observer.observe(element));
+}
+setupLandingMotion();
 
 function humanStatus(status) {
   return ({ reserved: "En préparation", provisioning: "Installation", building: "Création", reviewing: "Vérification", waiting_for_input: "Réponse attendue", publishing: "Mise en ligne", published: "En ligne", updating: "Modification", failed: "Intervention nécessaire", stopped: "Arrêté", stopping: "Arrêt en cours", starting: "Démarrage en cours", backing_up: "Sauvegarde en cours", restoring: "Restauration en cours", deleting_backup: "Suppression de sauvegarde", deleting_site: "Suppression du site" })[status] || status;
