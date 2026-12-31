@@ -1016,7 +1016,12 @@ async def create_site(data: SiteIn, request: Request, user: Annotated[User, Depe
         raise HTTPException(422, "Décrivez votre site en quelques mots")
     if idempotency_key and (len(idempotency_key) > 100 or not re.fullmatch(r"[A-Za-z0-9._-]+", idempotency_key)):
         raise HTTPException(422, "Identifiant de requête invalide")
-    reference = await checked_reference_url(data.reference_url)
+    # A customer often puts the existing site's URL in the brief instead of the optional URL field.
+    mentioned_url = re.search(r"https://[^\s<>\"']+", data.description, re.IGNORECASE)
+    reference_input = data.reference_url
+    if not reference_input and mentioned_url:
+        reference_input = mentioned_url.group(0).rstrip(".,;:!?)")
+    reference = await checked_reference_url(reference_input)
     await session.execute(sql_text("SELECT pg_advisory_xact_lock(791245)"))
     if idempotency_key:
         existing = await session.scalar(select(Site).where(Site.user_id == user.id, Site.request_key == idempotency_key))
