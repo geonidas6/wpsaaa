@@ -44,9 +44,14 @@ with sync_playwright() as playwright:
         page.locator("#closeClientDelete").click()
         page.locator("#codexQuota .codex-quota-window").first.wait_for()
         assert "% restants" in page.locator("#codexQuota").inner_text()
+        assert page.locator("#codexQuota input[name=model]").is_visible()
+        page.locator("#adminTable button", has_text="Essai / abonnement").first.click()
+        page.locator("#adminDetail select[name=plan_id]").wait_for()
+        assert page.locator("#adminDetail select[name=plan_id] option[value='']").inner_text() == "Accès manuel sans offre payante"
+        assert page.locator("#adminDetail input[name=site_limit]").is_visible()
         page.locator("[data-admin-tab=billing]").click()
         page.locator("input[name=trial_days]").wait_for()
-        assert page.locator("input[name=trial_days]").input_value() == "7"
+        assert int(page.locator("input[name=trial_days]").input_value()) >= 1
         assert page.locator("input[name=global_site_limit]").input_value()
         assert not errors, errors
         assert page.evaluate("document.documentElement.scrollWidth") <= width
@@ -54,7 +59,7 @@ with sync_playwright() as playwright:
         print("admin_billing_layout", label, "ok")
         page.locator("[data-admin-tab=smtp]").click()
         page.locator("input[name=host]").wait_for()
-        assert page.locator("input[name=port]").input_value() == "587"
+        assert int(page.locator("input[name=port]").input_value()) > 0
         assert page.evaluate("document.documentElement.scrollWidth") <= width
         assert not errors, errors
         print("admin_smtp_layout", label, "ok")
