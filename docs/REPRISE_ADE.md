@@ -69,12 +69,12 @@ Pour rejouer `probe_chat_upload.py` avec `docker compose run web`, ajouter `-l t
 7. Versions d'images épinglées, migrations SQL versionnées, tests de charge et de sécurité avant montée en capacité.
 8. Administration complète : la facturation, les offres, l'essai, les abonnements et la limite d'archives par site sont pilotables ; la restauration client et la suppression de site sont disponibles. L'export des données, la supervision et la gestion approfondie des incidents restent à livrer.
 
-Le contrôle de publication actuel vérifie l'accueil Elementor, puis le HTTPS et le HTML servi. Il ne prouve pas automatiquement toutes les fonctions métier du site. Codex doit retourner `waiting_for_input` quand une donnée essentielle manque.
+Le contrôle de publication vérifie l'accueil Elementor, le rendu privé dans Chromium, puis le HTTPS et le HTML servi. Le rapport du navigateur repère notamment les pages de test, menus en double, images cassées et débordements ; Codex reçoit une seconde passe de correction visuelle pour les nouveaux sites. Ces contrôles ne prouvent pas automatiquement toutes les fonctions métier ni une qualité artistique constante. Le diagnostic et les travaux restants sont dans [QUALITE_SITES.md](QUALITE_SITES.md). Codex doit retourner `waiting_for_input` quand une donnée essentielle manque.
 
 ## Déployer une modification
 
 1. Modifier et tester uniquement `/opt/wpsass`.
-2. Reconstruire la plateforme : `docker compose --env-file /etc/wpsass/platform.env -p wpsass up -d --build web`.
+2. Reconstruire la plateforme : `docker compose --env-file /etc/wpsass/platform.env -p wpsass up -d --build web`. Si `host/agent.Dockerfile` ou `host/review_site.py` change, exécuter aussi `docker build -t wpsass-agent:local -f host/agent.Dockerfile .`.
 3. Si `host/provisioner.py` change, redémarrer `wpsass-provisioner.service` après avoir vérifié qu'aucun job Codex n'est actif. Si le service est interrompu, les jobs expirés sont repris ; les nouveaux runners portent un nom `wpsass-agent-<job>`.
 4. Si les unités systemd changent, réinstaller leurs fichiers depuis `host/` puis `systemctl daemon-reload` et redémarrer l'unité concernée.
 5. Vérifier `/health`, le certificat, les labels réellement lancés, les jobs en base, le rendu du site et la version des assets servis. Une réponse HTTP 200 seule ne suffit pas.
