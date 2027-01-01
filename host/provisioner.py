@@ -172,6 +172,7 @@ def import_original_asset(site_id: str, args: list[str]) -> str:
             raise RuntimeError("WordPress media import did not return an ID")
         wp(site_id, ["post", "meta", "update", media_id, "_wpsass_asset_origin", "ai_original"], timeout=60)
         wp(site_id, ["post", "meta", "update", media_id, "_wpsass_asset_description", record["description"][:300]], timeout=60)
+        wp(site_id, ["post", "meta", "update", media_id, "_wp_attachment_image_alt", record["description"][:180]], timeout=60)
         return media_id
     finally:
         subprocess.run(["docker", "exec", wordpress_id, "rm", "-f", destination], capture_output=True, timeout=30, check=False)
@@ -466,6 +467,13 @@ def ensure_woocommerce(site_id: str) -> None:
         wp(site_id, ["plugin", "install", "woocommerce", "--activate"], timeout=360)
     api(f"/internal/sites/{site_id}/event", {"text": "Préparation des pages Boutique, Panier et Commande"})
     wp(site_id, ["eval", "if (!class_exists('WC_Install')) { WP_CLI::error('WooCommerce absent'); } WC_Install::create_pages();"], timeout=180)
+    # WooCommerce can create English page titles before its French language pack is ready.
+    # Rename only untouched defaults so a merchant's custom titles are preserved.
+    wp(site_id, ["eval", "if (str_starts_with(get_locale(),'fr_')) {"
+        "$titles=['woocommerce_shop_page_id'=>['Shop','Boutique'],'woocommerce_cart_page_id'=>['Cart','Panier'],"
+        "'woocommerce_checkout_page_id'=>['Checkout','Commande'],'woocommerce_myaccount_page_id'=>['My account','Mon compte']];"
+        "foreach($titles as $option=>$pair){$id=(int)get_option($option);$page=$id?get_post($id):null;"
+        "if($page&&strcasecmp($page->post_title,$pair[0])===0){wp_update_post(['ID'=>$id,'post_title'=>$pair[1]]);}}}"], timeout=60)
     # Show the actual WooCommerce catalog in the live preview, even while it is empty.
     wp(site_id, ["option", "update", "woocommerce_coming_soon", "no"], timeout=60)
     wp(site_id, ["option", "update", "woocommerce_store_pages_only", "no"], timeout=60)
@@ -765,6 +773,11 @@ def elementor_page(site_id: str, slug: str, title: str, filename: str) -> str:
     payload = base64.b64encode(json.dumps(content, ensure_ascii=False).encode()).decode()
     code = (
         "$data=json_decode(base64_decode('" + payload + "'),true);"
+        "$resolve=function(&$value)use(&$resolve){if(!is_array($value)){return;}"
+        "if(isset($value['id'],$value['url'])&&is_numeric($value['id'])&&(int)$value['id']>0){"
+        "$url=wp_get_attachment_url((int)$value['id']);if(!$url){WP_CLI::error('Elementor image ID not found');}$value['url']=$url;}"
+        "foreach($value as &$child){$resolve($child);}};"
+        "$resolve($data);"
         "$old=get_page_by_path('" + slug + "');"
         "$id=wp_insert_post(['ID'=>$old?$old->ID:0,'post_type'=>'page','post_status'=>'publish',"
         "'post_name'=>'" + slug + "','post_title'=>base64_decode('" + base64.b64encode(title.encode()).decode() + "')]);"
@@ -968,6 +981,8 @@ def run_codex_turn(job: dict, site_id: str, command_base: list[str], prompt: str
                 continue
             if item.get("type") == "thread.started":
                 thread_id = item.get("thread_id")
+                if isinstance(thread_id, str) and SITE_RE.fullmatch(thread_id):
+                    (tenant_dir(site_id) / "codex-thread-id").write_text(thread_id)
             detail = item.get("item", {})
             if item.get("type") == "item.completed" and detail.get("type") == "tool_call" and detail.get("tool") == "view_image":
                 viewed_images += 1
@@ -1136,6 +1151,7 @@ Pour une revue fiable, lance python3 /usr/local/bin/wpsass-review-site : l'outil
 Pour l'accueil, utilise le slug accueil. Tu peux créer pages, réglages, médias, thèmes et plugins via ces outils ; n'utilise pas Docker.
 Tu es responsable du résultat final, pas seulement de l'exécution littérale du brief. Déduis de l'activité, du public et de l'objectif les pages, sections, parcours, appels à l'action, microtextes et détails de finition utiles que le client n'a pas pensé à nommer. Réalise les améliorations pertinentes sans demander d'autorisation générale. Pour une petite modification après publication, soigne aussi son contexte visuel sans refaire arbitrairement le reste du site ni effacer du contenu existant. Respecte les choix explicites du client ; n'ajoute pas de fonctions hors sujet ou de coût externe non demandé. Ne fabrique jamais de coordonnées, chiffres, avis, logos, prix, certifications ou promesses métier.
 La qualité doit être perceptible sur chaque page, quel que soit le style demandé : sobre, classique, éditorial, luxueux, ludique ou autre. Commence par une direction visuelle propre au projet (palette, contrastes, typographies, échelle, rythme, iconographie, traitement des images et composants réutilisables). Vise une composition mémorable et professionnelle, avec une hiérarchie claire et des détails soignés ; évite la même maquette générique, les grands vides sans intention, les sections répétées et les styles Elementor par défaut. Prévois les états mobiles, les menus, les boutons, les formulaires et le pied de page avec le même niveau d'attention que l'accueil.
+Sur la première vue grand écran, compose ensemble l'identité, le message principal, l'action utile et un visuel pertinent sans imposer un long défilement pour comprendre l'offre. Si tu dessines des illustrations faute de médias réels, leur niveau de détail, leur variété et leur mise en scène doivent soutenir la direction artistique ; n'agrandis pas un pictogramme élémentaire comme image héro ou photo de produit. Dans les textes destinés aux visiteurs, parle de l'offre et de son usage plutôt que de WordPress, Elementor ou WooCommerce, sauf si ces technologies sont précisément le sujet du site. Une revue automatique sans erreur technique ne suffit pas à valider un rendu visuellement banal : examine les captures comme le ferait un directeur artistique et améliore toute composition qui ressemble encore à un brouillon.
 Rédige un contenu utile, spécifique à ce qui est connu du client et adapté à son public : titres qui disent quelque chose, bénéfices compréhensibles, sections complémentaires pertinentes, phrases naturelles, orthographe et ton cohérents. Supprime lorem ipsum, texte passe-partout, répétitions et contenus de remplissage. Si des faits indispensables manquent, avance sur les parties possibles puis pose une question ciblée ; distingue clairement une information à compléter d'un fait vérifié.
 Ajoute des animations et micro-interactions adaptées à la personnalité du site quand elles apportent du relief : entrées discrètes, transitions, retours au survol ou au focus, profondeur mesurée. Elles doivent être fluides sur mobile, ne pas masquer le contenu ni ralentir la lecture, et respecter prefers-reduced-motion. Mets les styles nécessaires dans le thème ou les outils WordPress appropriés, en gardant les contenus éditables comme widgets Elementor natifs. N'anime pas de faux processus et ne simule pas une fonction réelle.
 Si une information métier réelle manque ou une fonction annoncée n'a pas été vérifiée, pose une question précise sans l'inventer et rends status=waiting_for_input.
@@ -1239,6 +1255,10 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
                 status = "waiting_for_input"
                 questions.append("Dans quelles zones livrez-vous les produits physiques et quels frais ou modes de livraison faut-il configurer ?")
                 summary += " La livraison WooCommerce n'est pas encore configurée."
+            if product_count.isdigit() and int(product_count) > 0 and not commerce_report.get("physical_products") and not re.search(r"\b(num[eé]rique|digital|virtuel|t[eé]l[eé]charg)", site["description"], re.IGNORECASE):
+                status = "waiting_for_input"
+                questions.append("Les produits du catalogue sont actuellement déclarés virtuels. S'agit-il de produits physiques à livrer ?")
+                summary += " La nature physique ou virtuelle des produits reste à confirmer dans WooCommerce."
             if product_count.isdigit() and int(product_count) > 0 and not commerce_report.get("store_address_present"):
                 status = "waiting_for_input"
                 questions.append("Quelle est l'adresse commerciale à renseigner dans les réglages de la boutique ?")
@@ -1438,7 +1458,10 @@ def main() -> None:
             except Exception as error:
                 safe_error = redact_site(str(error), job["site"]["id"])
                 print(f"Job {job['id']} failed: {safe_error[:1000]}", flush=True)
-                api("/internal/jobs/result", {"job_id": job["id"], "status": "failed", "error": safe_error[:1000]})
+                thread_file = tenant_dir(job["site"]["id"]) / "codex-thread-id"
+                recovered_thread = thread_file.read_text().strip() if thread_file.is_file() and not thread_file.is_symlink() else None
+                api("/internal/jobs/result", {"job_id": job["id"], "status": "failed", "error": safe_error[:1000],
+                                               "thread_id": recovered_thread if recovered_thread and SITE_RE.fullmatch(recovered_thread) else None})
             finally:
                 finished.set()
                 beat.join(timeout=2)

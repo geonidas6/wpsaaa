@@ -80,6 +80,18 @@ try:
     image_id = result.stdout.strip()
     assert image_id.isdigit()
     assert provisioner.wp(site_id, ["post", "meta", "get", image_id, "_wpsass_asset_origin"]).strip() == "ai_original"
+    assert provisioner.wp(site_id, ["post", "meta", "get", image_id, "_wp_attachment_image_alt"]).strip() == "Illustration de recette vert foncé"
+    media_url = provisioner.wp(site_id, ["eval", f"echo wp_get_attachment_url({image_id});"]).strip()
+    (agent_dir / "image-test.json").write_text(json.dumps({"content": [
+        {"id": "abcdef01", "elType": "container", "settings": {}, "elements": [
+            {"id": "abcdef02", "elType": "widget", "widgetType": "heading", "settings": {"title": "Bienvenue sur notre site", "header_size": "h1"}, "elements": []},
+            {"id": "abcdef03", "elType": "widget", "widgetType": "image", "settings": {"image": {"id": int(image_id), "url": ""}}, "elements": []}
+        ]}
+    ]}))
+    provisioner.elementor_page(site_id, "accueil", "Accueil", "image-test.json")
+    home_id = provisioner.wp(site_id, ["option", "get", "page_on_front"]).strip()
+    saved = json.loads(provisioner.wp(site_id, ["post", "meta", "get", home_id, "_elementor_data"]))
+    assert saved[0]["elements"][1]["settings"]["image"]["url"] == media_url
     (assets / "invalid.png").write_bytes(b"not an image")
     os.chown(assets / "invalid.png", 10001, 10001)
     assert agent_tool("asset", "invalid.png").returncode != 0, "Non-image accepted"

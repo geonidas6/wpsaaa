@@ -91,6 +91,25 @@ def review() -> dict:
                     navigationMs: Math.round(performance.getEntriesByType('navigation')[0]?.duration || 0),
                     loadedStyles: [...document.querySelectorAll('link[rel="stylesheet"]')].map(e => e.href),
                     loadedScripts: [...document.scripts].map(e => e.src).filter(Boolean),
+                    lowContrast: (() => {
+                      const channels = value => (value.match(/[\\d.]+/g) || []).map(Number);
+                      const brightness = value => { const [r, g, b] = channels(value).map(v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }); return .2126 * r + .7152 * g + .0722 * b; };
+                      const findings = [];
+                      for (const element of document.querySelectorAll('h1,h2,h3,p,a,button')) {
+                        if (!element.getClientRects().length || !element.innerText?.trim() || getComputedStyle(element).visibility === 'hidden') continue;
+                        const style = getComputedStyle(element); let node = element; let background = 'rgb(255,255,255)'; let imageBackground = false;
+                        while (node) { const current = getComputedStyle(node); if (current.backgroundImage !== 'none') { imageBackground = true; break; } const rgba = channels(current.backgroundColor); if (rgba.length >= 3 && (rgba.length < 4 || rgba[3] >= .95)) { background = current.backgroundColor; break; } node = node.parentElement; }
+                        if (imageBackground) continue;
+                        const first = brightness(style.color), second = brightness(background);
+                        if (!Number.isFinite(first) || !Number.isFinite(second)) continue;
+                        const ratio = (Math.max(first, second) + .05) / (Math.min(first, second) + .05);
+                        const large = /^H[1-3]$/.test(element.tagName) || parseFloat(style.fontSize) >= 24;
+                        if (ratio < (large ? 3 : 4.5)) findings.push({tag: element.tagName.toLowerCase(), text: element.innerText.trim().slice(0, 60), ratio: Math.round(ratio * 10) / 10});
+                        if (findings.length >= 8) break;
+                      }
+                      return findings;
+                    })(),
+                    untranslatedCommerce: (() => { const text = (document.querySelector('main') || document.body).innerText; return ['Showing all', 'Default sorting', 'Read more', 'Home /'].filter(label => text.includes(label)); })(),
                     placeholderText: /lorem ipsum|texte de remplissage|your text here|add your heading text here/i.test((document.querySelector('main') || document.body).innerText),
                     defaultFooter: /designed with wordpress|proudly powered by wordpress|propulsé par wordpress/i.test((document.querySelector('footer') || document.body).innerText)
                 })""")
@@ -108,6 +127,15 @@ def review() -> dict:
                     issues.append(f"{path} contient {details['unnamedControls']} lien(s) ou bouton(s) sans nom accessible à {width} px.")
                 if details["unlabeledFields"]:
                     issues.append(f"{path} contient {details['unlabeledFields']} champ(s) sans libellé à {width} px.")
+                if width == 1440 and details["lowContrast"]:
+                    samples = "; ".join(f"{item['tag']} « {item['text']} » {item['ratio']}:1" for item in details["lowContrast"][:5])
+                    issues.append(f"{path} contient du texte trop peu contrasté : {samples}.")
+                if width == 1440 and details["language"].lower().startswith("fr") and details["untranslatedCommerce"]:
+                    issues.append(f"{path} affiche des libellés de boutique encore en anglais : " + ", ".join(details["untranslatedCommerce"]) + ".")
+                if details["language"].lower().startswith("fr") and any(
+                    title.casefold() in {"my account", "checkout", "cart", "shop"} for title in details["h1"]
+                ):
+                    issues.append(f"{path} conserve un titre de page WooCommerce en anglais.")
                 if not details["language"]:
                     issues.append(f"{path} ne déclare pas de langue HTML.")
                 if details["navigationMs"] > 5000:
@@ -162,7 +190,17 @@ def review() -> dict:
                     page.set_viewport_size({"width": 1440, "height": 900})
                     page.goto(origin + "/?add-to-cart=" + str(data["sample_product"]["id"]), wait_until="domcontentloaded", timeout=30000)
                     page.goto(origin + "/" + cart_page["slug"].strip("/") + "/", wait_until="domcontentloaded", timeout=30000)
-                    commerce_checks["cart"] = "passed" if data["sample_product"]["name"].casefold() in page.locator("body").inner_text().casefold() else "failed"
+                    # Cart blocks fetch their contents from the Store API after DOMContentLoaded.
+                    # Match a real cart row, not a product suggestion in the empty-cart view.
+                    cart_product = page.locator(
+                        ".wc-block-cart-items .wc-block-components-product-name, "
+                        ".woocommerce-cart-form .cart_item .product-name"
+                    ).filter(has_text=data["sample_product"]["name"]).first
+                    cart_product.wait_for(state="visible", timeout=15000)
+                    commerce_checks["cart"] = "passed"
+                    cart_shot = SHOTS / "cart-filled-1440.png"
+                    page.screenshot(path=str(cart_shot), full_page=True, animations="disabled")
+                    shots.append(str(cart_shot))
                 except Exception:
                     commerce_checks["cart"] = "failed"
                 if commerce_checks["cart"] == "failed":
@@ -171,6 +209,8 @@ def review() -> dict:
             warnings.append("Aucun mode de paiement WooCommerce n'est activé ; la vente n'est pas opérationnelle.")
         if data["woocommerce"] and data["physical_products"] and not data["shipping_methods"]:
             warnings.append("Aucune méthode de livraison WooCommerce n'est active pour les produits physiques.")
+        if data["woocommerce"] and data["products"] and not data["physical_products"]:
+            warnings.append("Tous les produits WooCommerce sont virtuels ; vérifier si des articles physiques doivent être livrés.")
         if data["woocommerce"] and data["products"] and not data["store_address"]:
             warnings.append("L'adresse de la boutique WooCommerce n'est pas renseignée.")
         if data["woocommerce"] and data["products"] and not data["terms_page"]:
