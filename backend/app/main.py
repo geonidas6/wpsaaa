@@ -318,6 +318,10 @@ class CodexCatalogIn(BaseModel):
     models: list[CodexCatalogModelIn] = Field(min_length=1, max_length=100)
 
 
+class JobProgressIn(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
 class TokenIn(BaseModel):
     token: str = Field(min_length=30, max_length=200)
 
@@ -1172,7 +1176,7 @@ async def site_preview_ticket(site_id: str, request: Request, user: Annotated[Us
 @app.get("/api/sites/{site_id}/messages")
 async def messages(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     await owned_site(site_id, user, session)
-    rows = (await session.scalars(select(Message).where(Message.site_id == site_id).order_by(Message.created_at, Message.id).limit(200))).all()
+    rows = list(reversed((await session.scalars(select(Message).where(Message.site_id == site_id).order_by(Message.created_at.desc(), Message.id.desc()).limit(200))).all()))
     ids = {aid for row in rows for aid in json.loads(row.attachments_json or "[]")}
     files = {item.id: item for item in (await session.scalars(select(Attachment).where(Attachment.site_id == site_id, Attachment.id.in_(ids)))).all()} if ids else {}
     return [{"id": x.id, "role": x.role, "content": x.content, "targets": json.loads(x.context or "[]"),
@@ -1726,6 +1730,28 @@ async def internal_event(site_id: str, data: dict, _: Annotated[None, Depends(pr
         session.add(Event(site_id=site_id, kind=kind, text=stage))
         await session.commit()
     return {"ok": True}
+
+
+@app.post("/internal/jobs/{job_id}/progress")
+async def internal_job_progress(job_id: str, data: JobProgressIn, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    job = await session.get(Job, job_id)
+    if not job or job.kind != "build" or job.status != "running" or not job.started_at:
+        raise HTTPException(409, "Tâche Codex inactive")
+    text = data.text.strip()
+    if not text:
+        raise HTTPException(422, "Message de progression vide")
+    last = await session.scalar(select(Message).where(Message.site_id == job.site_id, Message.role == "progress")
+                                .order_by(Message.created_at.desc()).limit(1))
+    if last and last.created_at >= now() - timedelta(seconds=10):
+        return {"stored": False}
+    count = await session.scalar(select(func.count(Message.id)).where(Message.site_id == job.site_id, Message.role == "progress",
+                                                                  Message.created_at >= job.started_at))
+    if count >= 30:
+        return {"stored": False}
+    session.add(Message(site_id=job.site_id, role="progress", content=text))
+    session.add(Event(site_id=job.site_id, kind="chat_progress", text="L’assistant a partagé une étape de son travail"))
+    await session.commit()
+    return {"stored": True}
 
 
 @app.get("/api/admin/overview")

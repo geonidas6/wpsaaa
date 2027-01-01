@@ -337,6 +337,32 @@ def publish_progress(site_id: str, message: str) -> None:
         print(f"Progress event failed for site {site_id}: {error}", flush=True)
 
 
+def progress_from_agent_message(value: str) -> str:
+    """Use only the client-facing summary, never a raw Codex event or tool output."""
+    text = value.strip()
+    if text.startswith("{"):
+        try:
+            summary = json.loads(text).get("summary")
+        except (ValueError, AttributeError):
+            return ""
+        if not isinstance(summary, str):
+            return ""
+        text = summary.strip()
+    if not text or text.startswith(("{", "[")):
+        return ""
+    return text[:500]
+
+
+def publish_chat_progress(job_id: str, site_id: str, message: str) -> None:
+    text = redact_site(message.strip(), site_id)[:500]
+    if not text:
+        return
+    try:
+        api(f"/internal/jobs/{job_id}/progress", {"text": text})
+    except Exception as error:
+        print(f"Chat progress failed for job {job_id}: {type(error).__name__}", flush=True)
+
+
 def validate_elementor_content(content: list) -> set[str]:
     """Require individually editable Elementor widgets, not an HTML page in disguise."""
     if not content:
@@ -693,6 +719,7 @@ Si le client demande une refonte, commence par dresser la liste des pages, secti
 Pour une référence d'inspiration sans demande de refonte, n'en copie pas l'identité, les textes ou les médias.
 Ne t'arrête jamais au premier rendu. Construis, ouvre les vraies pages dans Chromium, critique le design et les textes, corrige, puis contrôle de nouveau. Pour une création ou refonte, inspecte toutes les pages importantes en grand écran, à 390 px et à 320 px ; pour une modification ciblée, inspecte au minimum les pages touchées et les éléments partagés concernés. Vérifie la hiérarchie, les espacements, les longueurs de ligne, la lisibilité, les images et vrais logos, les contrastes, les animations, le menu, les liens, les appels à l'action, les formulaires et les débordements. Vérifie que le contenu répond au besoin réel du visiteur et que les sections ne donnent pas une impression de brouillon ou de modèle par défaut. Les témoignages doivent être mis en page comme des cartes lisibles ; n'affiche pas de faux avatars. Un formulaire dont l'envoi n'est pas configuré ne doit pas montrer un bouton d'envoi utilisable : masque ce formulaire et propose un autre moyen de contact réel jusqu'à son activation. Corrige les défauts visibles avant de terminer. Le rapport checks doit nommer les pages et tailles effectivement inspectées, les défauts corrigés et les fonctions réellement testées ; ne déclare pas de contrôle que tu n'as pas effectué.
 Le travail doit être réellement enregistré dans WordPress avant d'annoncer qu'il est terminé.
+Pendant ton travail, adresse au client de courts messages de progression en français dans tes réponses de commentaire : ce que tu examines, ce qui vient d'être réellement enregistré, les contrôles que tu lances et les difficultés concrètes. Écris à la première personne, une ou deux phrases utiles au début, après chaque étape importante et avant la vérification finale. Ne répète pas des formules vagues, ne révèle ni commandes, ni secrets, ni identifiants, et ne présente pas une intention comme un résultat acquis. Le rapport final reste l'objet JSON demandé.
 Termine par l'objet JSON demandé : status, summary, questions et checks. Ne marque done que si toutes les fonctions promises sont réellement opérationnelles et vérifiées.'''
     command = ["docker", "run", "--rm", "--interactive", "--name", "wpsass-agent-" + job["id"][:12], "--label", "wpsass.agent=1", "--network", "wpsass-site-" + site_id[:12] + "_private", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "-v", f"{agent_dir}:/work", "-v", f"{codex_home}:/codex", "-v", f"{SOCKET}:/run/wpsass/tools.sock", "-v", f"{CODEX_BIN}:/usr/local/bin/codex:ro", "-v", f"{CODEX_BIN.parent / 'codex-code-mode-host'}:/usr/local/bin/codex-code-mode-host:ro", "-v", f"{CODEX_BIN.parent / 'codex-exec-server'}:/usr/local/bin/codex-exec-server:ro", "-e", "CODEX_HOME=/codex", "-e", f"WPSASS_SITE_ID={site_id}", "-e", "WPSASS_SITE_TOKEN", "-w", "/work", "wpsass-agent:local", "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--output-schema", "/work/result.schema.json"]
     if job.get("codex_model"):
@@ -702,6 +729,7 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
     else:
         command.append("-")
     api(f"/internal/sites/{site_id}/event", {"text": "Création du site avec Codex"})
+    publish_chat_progress(job["id"], site_id, "Je commence à examiner votre demande et le site actuel. Je vous tiendrai informé des étapes importantes ici.")
     agent_environment = {**os.environ, "WPSASS_SITE_TOKEN": env["SITE_TOKEN"]}
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, bufsize=1, env=agent_environment)
@@ -744,7 +772,12 @@ Termine par l'objet JSON demandé : status, summary, questions et checks. Ne mar
                 thread_id = item.get("thread_id")
             detail = item.get("item", {})
             if item.get("type") == "item.completed" and detail.get("type") == "agent_message":
-                reply = detail.get("text", "")
+                if detail.get("phase") == "commentary":
+                    progress = progress_from_agent_message(detail.get("text", ""))
+                    if progress:
+                        publish_chat_progress(job["id"], site_id, progress)
+                else:
+                    reply = detail.get("text", "")
             if item.get("type") == "item.started" and detail.get("type") == "command_execution":
                 progress = progress_for_command(detail.get("command", ""))
                 if progress != last_progress:

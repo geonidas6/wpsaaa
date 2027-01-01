@@ -18,6 +18,7 @@ let pendingCreateKey = null;
 let adminTab = "users";
 let deletingClient = null;
 let draftFiles = [];
+let unreadProgress = 0;
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
@@ -316,6 +317,7 @@ $("studioBackup").onclick = () => requestBackup(selectedSite, $("studioBackup"))
 
 async function openStudio(id) {
   try { selectedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  unreadProgress = 0;
   draftFiles.forEach((item) => item.url && URL.revokeObjectURL(item.url)); draftFiles = []; renderDraftFiles(); error("chatError", "");
   delete $("chatMessages").dataset.last;
   selections = []; selectingElement = false; selectionBridgeReady = false; selectionBridgeToken = crypto.randomUUID(); renderSelections(); updateSelectionButton();
@@ -323,7 +325,7 @@ async function openStudio(id) {
   show("studioView"); updateStudio();
   try { renderMessages(await api(`/api/sites/${id}/messages`)); } catch {}
   eventStream = new EventSource(`/api/sites/${id}/events`);
-  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); $("activityText").textContent = data.text; if (selectedSite?.active_job?.kind === "build" && selectedSite.active_job.status !== "pending") { $("assistantProgressText").textContent = data.text; $("previewWorkingText").textContent = data.text; } if (data.kind === "site_changed" && !$("siteFrame").hidden) refreshPreview(); refreshSite(); } catch {} };
+  eventStream.onmessage = (event) => { try { const data = JSON.parse(event.data); if (data.kind === "chat_progress") { if (!$("studioLayout").classList.contains("drawer-open")) unreadProgress++; updateAssistantToggleLabel(); refreshMessages().catch(() => {}); return; } $("activityText").textContent = data.text; if (selectedSite?.active_job?.kind === "build" && selectedSite.active_job.status !== "pending") { $("assistantProgressText").textContent = data.text; $("previewWorkingText").textContent = data.text; } if (data.kind === "site_changed" && !$("siteFrame").hidden) refreshPreview(); refreshSite(); } catch {} };
   pollTimer = setInterval(refreshSite, 4000);
 }
 
@@ -332,8 +334,20 @@ async function refreshSite() {
   try {
     const site = await api(`/api/sites/${selectedSite.id}`);
     if (site.revision !== selectedSite.revision || site.status !== selectedSite.status || site.stage !== selectedSite.stage || JSON.stringify(site.active_job) !== JSON.stringify(selectedSite.active_job)) { selectedSite = site; updateStudio(); }
-    renderMessages(await api(`/api/sites/${site.id}/messages`));
+    await refreshMessages();
   } catch {}
+}
+
+async function refreshMessages() {
+  const siteId = selectedSite?.id;
+  if (!siteId) return;
+  const items = await api(`/api/sites/${siteId}/messages`);
+  if (selectedSite?.id === siteId) renderMessages(items);
+}
+
+function updateAssistantToggleLabel() {
+  if (unreadProgress) $("assistantToggleText").textContent = `Atelier · ${unreadProgress} étape${unreadProgress > 1 ? "s" : ""} à lire`;
+  else $("assistantToggleText").textContent = selectedSite?.status === "waiting_for_input" ? "Atelier · réponse attendue" : "Atelier";
 }
 
 function updateStudio() {
@@ -353,7 +367,7 @@ function updateStudio() {
   $("studioBackup").classList.toggle("is-saving", saving);
   $("studioBackup").textContent = saving ? "Sauvegarde…" : "Sauvegarder";
   $("showCredentials").hidden = ["reserved", "provisioning"].includes(site.status);
-  $("assistantToggleText").textContent = site.status === "waiting_for_input" ? "Atelier · réponse attendue" : "Atelier";
+  updateAssistantToggleLabel();
   $("openSite").href = site.url; $("openAdmin").href = `${site.url}/wp-admin/`;
   const ready = !["reserved", "provisioning", "stopped", "stopping", "starting", "restoring", "deleting_site"].includes(site.status);
   updateSelectionButton();
@@ -365,12 +379,14 @@ function updateStudio() {
 }
 
 function setAssistantOpen(open) {
+  if (open) unreadProgress = 0;
   $("studioLayout").classList.toggle("drawer-open", open);
   $("assistantToggle").setAttribute("aria-expanded", String(open));
   $("assistantToggle").setAttribute("aria-label", open ? "Fermer l’assistant" : "Ouvrir l’assistant");
   $("chatDrawer").setAttribute("aria-hidden", String(!open));
   $("chatDrawer").inert = !open;
   $("chatBackdrop").hidden = !open;
+  updateAssistantToggleLabel();
   if (open) $("closeAssistant").focus();
   else if ($("chatDrawer").contains(document.activeElement)) $("assistantToggle").focus();
 }
@@ -448,7 +464,9 @@ function renderMessages(items) {
   if (current === last) return;
   box.replaceChildren();
   for (const msg of items) {
-    const row = document.createElement("div"); row.className = `chat-message ${msg.role === "user" ? "user" : "assistant"}`; row.textContent = msg.content;
+    const row = document.createElement("div"); row.className = `chat-message ${msg.role === "user" ? "user" : msg.role === "progress" ? "progress" : "assistant"}`;
+    if (msg.role === "progress") { const heading = document.createElement("small"); heading.className = "progress-label"; heading.textContent = "Étape du travail"; row.append(heading); }
+    const content = document.createElement("span"); content.textContent = msg.content; row.append(content);
     for (const target of msg.targets || []) {
       const detail = document.createElement("div"); detail.className = "sent-selection";
       detail.textContent = `◈ ${target.page} · ${target.instruction}`; row.append(detail);
