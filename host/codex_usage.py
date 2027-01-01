@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import selectors
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import time
 from provisioner import CODEX_AUTH, CODEX_BIN, ROOT, api
 
 
-def read_limits() -> list[dict]:
+def read_codex_status() -> tuple[list[dict], list[dict]]:
     work = ROOT / "codex-usage"
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     home = ROOT / "codex-usage-home"
@@ -55,8 +56,16 @@ def read_limits() -> list[dict]:
             send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "wpsass", "version": "1.0.0"}}})
             response(1)
             send({"method": "initialized"})
-            send({"id": 2, "method": "account/rateLimits/read"})
-            data = response(2)
+            send({"id": 2, "method": "model/list", "params": {}})
+            try:
+                catalog = response(2)
+            except (RuntimeError, TimeoutError):
+                catalog = {}
+            send({"id": 3, "method": "account/rateLimits/read"})
+            try:
+                data = response(3)
+            except (RuntimeError, TimeoutError):
+                data = {}
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -78,15 +87,30 @@ def read_limits() -> list[dict]:
         windows.append({"kind": kind, "duration_minutes": duration if isinstance(duration, int) and 1 <= duration <= 20160 else None,
                         "remaining_percent": max(0, min(100, 100 - used)),
                         "resets_at": resets_at if isinstance(resets_at, int) and resets_at >= 0 else None})
-    return windows
+    models = []
+    seen = set()
+    for item in catalog.get("data", []):
+        model_id = item.get("id")
+        name = item.get("displayName") or model_id
+        if (item.get("hidden") or not isinstance(model_id, str) or
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model_id) or
+                not isinstance(name, str) or not 1 <= len(name) <= 100 or model_id in seen):
+            continue
+        models.append({"id": model_id, "name": name})
+        seen.add(model_id)
+        if len(models) == 100:
+            break
+    return windows, models
 
 
 def publish_forever() -> None:
     while True:
         try:
-            windows = read_limits()
+            windows, models = read_codex_status()
             if windows:
                 api("/internal/codex/usage", {"windows": windows})
+            if models:
+                api("/internal/codex/models", {"models": models})
         except Exception as error:
             print(f"Codex usage refresh failed: {type(error).__name__}", flush=True)
         time.sleep(60)

@@ -34,11 +34,19 @@ async def run():
             def headers(token):
                 return {"Origin": platform.PUBLIC_URL, "Cookie": f"wpsass_session={token}"}
             assert (await http.get("/api/admin/codex/model", headers=headers(client_token))).status_code == 403
-            response = await http.put("/api/admin/codex/model", headers=headers(admin_token), json={"model": "gpt-5.3-codex"})
+            assert (await http.post("/internal/codex/models", json={"models": [{"id": "example", "name": "Example"}]})).status_code == 403
+            current = (await http.get("/api/admin/codex/model", headers=headers(admin_token))).json()
+            assert current["models"], "Codex catalogue has not been synchronized"
+            chosen = current["models"][0]["id"]
+            assert (await http.put("/api/admin/codex/model", headers=headers(admin_token), json={"model": "unknown-model"})).status_code == 422
+            response = await http.put("/api/admin/codex/model", headers=headers(admin_token), json={"model": chosen})
             assert response.status_code == 200, response.text
-            assert response.json()["model"] == "gpt-5.3-codex"
+            assert response.json()["model"] == chosen
             response = await http.get("/api/admin/codex/model", headers=headers(admin_token))
-            assert response.json()["model"] == "gpt-5.3-codex"
+            assert response.json()["model"] == chosen
+            assert len(response.json()["models"]) >= 1
+            response = await http.put("/api/admin/codex/model", headers=headers(admin_token), json={"model": None})
+            assert response.status_code == 200 and response.json()["model"] is None
             response = await http.post(f"/api/admin/users/{client_id}/subscription", headers=headers(admin_token),
                 json={"plan_id": None, "days": 30, "site_limit": 5})
             assert response.status_code == 200, response.text

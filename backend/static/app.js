@@ -740,11 +740,21 @@ async function renderCodexQuota() {
     const current = await api("/api/admin/codex/model");
     const form = document.createElement("form"); form.className = "admin-form";
     const label = document.createElement("label"); label.textContent = "Modèle Codex utilisé pour les prochains travaux";
-    const input = document.createElement("input"); input.name = "model"; input.type = "text"; input.maxLength = 80; input.placeholder = "Modèle par défaut du CLI"; input.value = current.model || "";
-    const note = document.createElement("small"); note.textContent = "Laissez vide pour utiliser le modèle par défaut du Codex CLI. Le changement s’applique aux nouvelles tâches.";
+    const input = document.createElement("select"); input.name = "model";
+    const defaultOption = document.createElement("option"); defaultOption.value = ""; defaultOption.textContent = "Modèle par défaut du Codex CLI"; input.append(defaultOption);
+    for (const model of current.models || []) {
+      const option = document.createElement("option"); option.value = model.id; option.textContent = model.name === model.id ? model.id : `${model.name} (${model.id})`; option.disabled = current.stale; input.append(option);
+    }
+    if (current.model && !(current.models || []).some((model) => model.id === current.model)) {
+      const previous = document.createElement("option"); previous.value = current.model; previous.textContent = `${current.model} (plus disponible)`; previous.disabled = true; input.append(previous);
+    }
+    input.value = current.model || "";
+    const note = document.createElement("small"); note.textContent = current.stale ? "Catalogue Codex indisponible ou ancien. Actualisez dans quelques instants ; le modèle par défaut reste disponible." : "Les modèles sont fournis par le compte Codex connecté au serveur. Le changement s’applique aux nouvelles tâches.";
     const save = document.createElement("button"); save.type = "submit"; save.textContent = "Enregistrer le modèle";
+    input.onchange = () => { save.disabled = !!input.selectedOptions[0]?.disabled; };
+    input.onchange();
     label.append(input); form.append(label, note, save); box.append(form);
-    form.onsubmit = async (event) => { event.preventDefault(); save.disabled = true; try { const result = await api("/api/admin/codex/model", { method: "PUT", body: JSON.stringify({ model: input.value.trim() || null }) }); input.value = result.model || ""; note.textContent = `Modèle enregistré : ${result.model || "défaut du CLI"}. Il sera utilisé pour les nouvelles tâches.`; } catch (e) { error("adminError", e.message); } finally { save.disabled = false; } };
+    form.onsubmit = async (event) => { event.preventDefault(); save.disabled = true; try { const result = await api("/api/admin/codex/model", { method: "PUT", body: JSON.stringify({ model: input.value || null }) }); input.value = result.model || ""; note.textContent = `Modèle enregistré : ${result.model || "défaut du CLI"}. Il sera utilisé pour les nouvelles tâches.`; error("adminError", ""); } catch (e) { error("adminError", e.message); } finally { save.disabled = false; } };
   } catch (e) { error("adminError", e.message); }
   try {
     const data = await api("/api/admin/codex/usage");

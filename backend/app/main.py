@@ -97,6 +97,13 @@ class CodexSettings(Base):
     model: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
+class CodexCatalog(Base):
+    __tablename__ = "codex_catalog"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    models_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class AuthToken(Base):
     __tablename__ = "auth_tokens"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -300,6 +307,15 @@ class CodexWindowIn(BaseModel):
 
 class CodexUsageIn(BaseModel):
     windows: list[CodexWindowIn] = Field(max_length=2)
+
+
+class CodexCatalogModelIn(BaseModel):
+    id: str = Field(max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+    name: str = Field(min_length=1, max_length=100)
+
+
+class CodexCatalogIn(BaseModel):
+    models: list[CodexCatalogModelIn] = Field(min_length=1, max_length=100)
 
 
 class TokenIn(BaseModel):
@@ -1420,6 +1436,18 @@ async def store_codex_usage(data: CodexUsageIn, _: Annotated[None, Depends(provi
     return {"ok": True}
 
 
+@app.post("/internal/codex/models")
+async def store_codex_models(data: CodexCatalogIn, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    row = await session.get(CodexCatalog, 1)
+    if not row:
+        row = CodexCatalog(id=1)
+        session.add(row)
+    row.models_json = json.dumps([model.model_dump() for model in data.models])
+    row.updated_at = now()
+    await session.commit()
+    return {"ok": True}
+
+
 @app.get("/api/admin/codex/usage")
 async def admin_codex_usage(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
     row = await session.get(CodexUsage, 1)
@@ -1431,7 +1459,11 @@ async def admin_codex_usage(_: Annotated[User, Depends(admin_actor)], session: A
 @app.get("/api/admin/codex/model")
 async def admin_codex_model(_: Annotated[User, Depends(admin_actor)], session: Annotated[AsyncSession, Depends(db)]):
     row = await session.get(CodexSettings, 1)
-    return {"model": row.model if row else None}
+    catalog = await session.get(CodexCatalog, 1)
+    return {"model": row.model if row else None,
+            "models": json.loads(catalog.models_json) if catalog else [],
+            "updated_at": catalog.updated_at.isoformat() if catalog else None,
+            "stale": not catalog or catalog.updated_at < now() - timedelta(minutes=10)}
 
 
 @app.put("/api/admin/codex/model")
@@ -1440,6 +1472,12 @@ async def admin_set_codex_model(data: CodexModelIn, request: Request, actor: Ann
     model = (data.model or "").strip() or None
     if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model):
         raise HTTPException(422, "Nom de modèle Codex invalide")
+    if model:
+        catalog = await session.get(CodexCatalog, 1)
+        if not catalog or catalog.updated_at < now() - timedelta(minutes=10):
+            raise HTTPException(503, "Catalogue Codex indisponible. Réessayez après sa synchronisation.")
+        if model not in {item["id"] for item in json.loads(catalog.models_json)}:
+            raise HTTPException(422, "Ce modèle n'est pas disponible pour le compte Codex du serveur")
     row = await session.get(CodexSettings, 1)
     if not row:
         row = CodexSettings(id=1)

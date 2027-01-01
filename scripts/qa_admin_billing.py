@@ -44,7 +44,10 @@ with sync_playwright() as playwright:
         page.locator("#closeClientDelete").click()
         page.locator("#codexQuota .codex-quota-window").first.wait_for()
         assert "% restants" in page.locator("#codexQuota").inner_text()
-        assert page.locator("#codexQuota input[name=model]").is_visible()
+        model_select = page.locator("#codexQuota select[name=model]")
+        assert model_select.is_visible()
+        assert model_select.locator("option").count() > 1
+        assert model_select.locator("option[value='']").inner_text() == "Modèle par défaut du Codex CLI"
         page.locator("#adminTable button", has_text="Essai / abonnement").first.click()
         page.locator("#adminDetail select[name=plan_id]").wait_for()
         assert page.locator("#adminDetail select[name=plan_id] option[value='']").inner_text() == "Accès manuel sans offre payante"
