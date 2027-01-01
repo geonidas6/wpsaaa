@@ -115,3 +115,6 @@ body.studio-mode .studio{position:fixed;inset:0;z-index:20;width:100vw;height:10
 .admin-row:hover{background:#f8fbf8}
 .admin-toolbar input:focus,.profile-card input:focus,.form-card input:focus,.form-card textarea:focus,.form-card select:focus{border-color:#087c70;box-shadow:0 0 0 3px #087c701a;outline:none}
 @media(max-width:700px){.admin-toolbar{display:block}.admin-toolbar input{width:100%;min-width:0}.admin-tabs{margin-right:-18px;padding-right:18px}}
+.quality-findings{display:grid;gap:7px;margin:12px 0;padding-left:22px;font-size:13px;line-height:1.45;color:#334d45}
+.quality-findings .issue::marker{color:#bb633c}
+.quality-findings .warning::marker{color:#a9812d}

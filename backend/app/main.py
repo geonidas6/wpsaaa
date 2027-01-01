@@ -247,6 +247,13 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class QualityReview(Base):
+    __tablename__ = "site_quality_reviews"
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.id"), primary_key=True)
+    report_json: Mapped[str] = mapped_column(Text)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class Job(Base):
     __tablename__ = "jobs"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -357,7 +364,7 @@ class BillingSettingsIn(BaseModel):
 class BackupRegisterIn(BaseModel):
     site_id: str
     filename: str = Field(max_length=160)
-    source: str = Field(pattern="^(manual|scheduled|safety|imported)$")
+    source: str = Field(pattern="^(manual|scheduled|safety|pre_ai|imported)$")
     size_bytes: int = Field(ge=1)
     preserve_existing: bool = False
 
@@ -1117,6 +1124,13 @@ async def get_site(site_id: str, user: Annotated[User, Depends(current_user)], s
     return result
 
 
+@app.get("/api/sites/{site_id}/quality")
+async def get_site_quality(site_id: str, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
+    await owned_site(site_id, user, session)
+    row = await session.get(QualityReview, site_id)
+    return {"checked_at": row.checked_at.isoformat(), **json.loads(row.report_json)} if row else None
+
+
 @app.post("/api/sites/{site_id}/retry")
 async def retry_site(site_id: str, request: Request, user: Annotated[User, Depends(current_user)], session: Annotated[AsyncSession, Depends(db)]):
     check_origin(request)
@@ -1286,6 +1300,7 @@ async def purge_site_data(site: Site, session: AsyncSession) -> None:
         (UPLOAD_DIR / item.id).unlink(missing_ok=True)
     await session.execute(delete(Attachment).where(Attachment.site_id == site.id))
     await session.execute(delete(BackupRecord).where(BackupRecord.site_id == site.id))
+    await session.execute(delete(QualityReview).where(QualityReview.site_id == site.id))
     await session.execute(delete(Message).where(Message.site_id == site.id))
     await session.execute(delete(Event).where(Event.site_id == site.id))
     await session.execute(delete(AuditEvent).where(AuditEvent.target_site_id == site.id))
@@ -1668,6 +1683,7 @@ async def job_result(data: JobResult, _: Annotated[None, Depends(provisioner_aut
         site.revision += 1
         site.source_commit = None
         site.codex_thread_id = None
+        await session.execute(delete(QualityReview).where(QualityReview.site_id == site.id))
     elif row.kind == "delete_site" and data.status == "done":
         site.status, default_stage = "deleted", "Site supprimé"
     elif data.status != "done":
@@ -1729,6 +1745,27 @@ async def internal_event(site_id: str, data: dict, _: Annotated[None, Depends(pr
         site.current_stage = stage
         session.add(Event(site_id=site_id, kind=kind, text=stage))
         await session.commit()
+    return {"ok": True}
+
+
+@app.post("/internal/sites/{site_id}/quality")
+async def internal_site_quality(site_id: str, data: dict, _: Annotated[None, Depends(provisioner_auth)], session: Annotated[AsyncSession, Depends(db)]):
+    if not await session.get(Site, site_id):
+        raise HTTPException(404)
+    if not isinstance(data.get("issues"), list) or not isinstance(data.get("warnings"), list) or not isinstance(data.get("pages_reviewed"), int):
+        raise HTTPException(422, "Rapport de qualité invalide")
+    if len(data["issues"]) > 100 or len(data["warnings"]) > 100 or data["pages_reviewed"] > 100:
+        raise HTTPException(422, "Rapport de qualité trop grand")
+    payload = json.dumps(data, ensure_ascii=False)
+    if len(payload) > 80_000:
+        raise HTTPException(413, "Rapport de qualité trop grand")
+    row = await session.get(QualityReview, site_id)
+    if row:
+        row.report_json = payload
+        row.checked_at = now()
+    else:
+        session.add(QualityReview(site_id=site_id, report_json=payload))
+    await session.commit()
     return {"ok": True}
 
 
@@ -2035,9 +2072,11 @@ async def admin_site_detail(site_id: str, actor: Annotated[User, Depends(admin_a
     owner = await session.get(User, site.user_id)
     jobs = (await session.scalars(select(Job).where(Job.site_id == site.id).order_by(Job.created_at.desc()).limit(50))).all()
     messages = (await session.scalars(select(Message).where(Message.site_id == site.id).order_by(Message.created_at.desc()).limit(50))).all()
+    quality = await session.get(QualityReview, site.id)
     session.add(AuditEvent(actor_user_id=actor.id, action="admin_view_site", target_site_id=site.id, target_user_id=owner.id))
     await session.commit()
     return {"site": site_json(site), "owner_email": owner.email,
+            "quality": {"checked_at": quality.checked_at.isoformat(), **json.loads(quality.report_json)} if quality else None,
             "jobs": [{"id": job.id, "kind": job.kind, "status": job.status, "attempts": job.attempts, "created_at": job.created_at.isoformat()} for job in jobs],
             "messages": [{"role": msg.role, "content": msg.content, "created_at": msg.created_at.isoformat()} for msg in reversed(messages)]}
 

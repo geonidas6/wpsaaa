@@ -217,6 +217,17 @@ function renderSites() {
 }
 
 const backupReady = (site) => ["published", "waiting_for_input", "failed"].includes(site.status);
+function renderQuality(root, quality) {
+  root.replaceChildren();
+  if (!quality) { root.textContent = "Le contrôle visuel sera disponible après la première construction."; return; }
+  const summary = document.createElement("p");
+  summary.textContent = `${new Date(quality.checked_at).toLocaleString("fr-FR")} · ${quality.pages_reviewed} vue(s) contrôlée(s) · ${quality.issues.length} défaut(s) détecté(s)`;
+  root.append(summary);
+  const items = [...quality.issues.map((text) => ({ text, kind: "issue" })), ...quality.warnings.map((text) => ({ text, kind: "warning" }))];
+  if (!items.length) { const ok = document.createElement("p"); ok.textContent = "Les contrôles automatiques n'ont relevé aucun défaut. Une vérification humaine reste utile."; root.append(ok); }
+  else { const list = document.createElement("ul"); list.className = "quality-findings"; for (const item of items.slice(0, 12)) { const line = document.createElement("li"); line.className = item.kind; line.textContent = item.text; list.append(line); } root.append(list); }
+  if (quality.commerce_checks?.cart && quality.commerce_checks.cart !== "not_tested") { const cart = document.createElement("p"); cart.textContent = `Parcours panier : ${quality.commerce_checks.cart === "passed" ? "vérifié" : "à corriger"}.`; root.append(cart); }
+}
 async function requestBackup(site, button) {
   if (!site || !backupReady(site)) return;
   button.disabled = true; button.classList.add("is-saving");
@@ -231,6 +242,7 @@ async function requestBackup(site, button) {
 }
 async function manageSite(id) {
   try { managedSite = await api(`/api/sites/${id}`); } catch { return dashboard(); }
+  if (!$('qualityPanel')) { const panel = document.createElement("section"); panel.id = "qualityPanel"; panel.className = "manage-panel"; const title = document.createElement("h2"); title.textContent = "Qualité du site"; const content = document.createElement("div"); content.id = "qualityList"; panel.append(title, content); document.querySelector("#siteManageView .manage-grid").prepend(panel); }
   show("siteManageView"); error("manageError", "");
   await refreshManage();
   manageTimer = setInterval(refreshManage, 4000);
@@ -238,10 +250,11 @@ async function manageSite(id) {
 async function refreshManage() {
   if (!managedSite || $("siteManageView").hidden) return;
   try {
-    const [site, data, history] = await Promise.all([
-      api(`/api/sites/${managedSite.id}`), api(`/api/sites/${managedSite.id}/backups`), api(`/api/sites/${managedSite.id}/history`),
+    const [site, data, history, quality] = await Promise.all([
+      api(`/api/sites/${managedSite.id}`), api(`/api/sites/${managedSite.id}/backups`), api(`/api/sites/${managedSite.id}/history`), api(`/api/sites/${managedSite.id}/quality`),
     ]);
     managedSite = site;
+    renderQuality($("qualityList"), quality);
     $("manageTitle").textContent = site.name;
     $("manageSubtitle").textContent = `${site.url.replace("https://", "")} · ${humanStatus(site.status)}`;
     const busy = Boolean(data.active_operation);
@@ -254,7 +267,7 @@ async function refreshManage() {
     for (const backup of data.backups) {
       const row = document.createElement("div"); row.className = "backup-row";
       const info = document.createElement("div"); const title = document.createElement("strong"); title.textContent = new Date(backup.created_at).toLocaleString("fr-FR");
-      const detail = document.createElement("small"); detail.textContent = `${({ manual: "Manuelle", scheduled: "Automatique", safety: "Avant restauration", imported: "Existante" })[backup.source] || backup.source} · ${(backup.size_bytes / 1048576).toFixed(1)} Mo`;
+      const detail = document.createElement("small"); detail.textContent = `${({ manual: "Manuelle", scheduled: "Automatique", safety: "Avant restauration", pre_ai: "Avant modification IA", imported: "Existante" })[backup.source] || backup.source} · ${(backup.size_bytes / 1048576).toFixed(1)} Mo`;
       info.append(title, detail);
       const actions = document.createElement("div"); actions.className = "backup-row-actions";
       const restore = document.createElement("button"); restore.type = "button"; restore.textContent = "Restaurer"; restore.disabled = busy || !backupReady(site); restore.onclick = () => openBackupAction("restore", backup);
@@ -841,6 +854,7 @@ async function adminSiteDetail(id) {
     const title = document.createElement("h2"); title.textContent = `${data.site.name} · ${humanStatus(data.site.status)}`;
     const owner = document.createElement("p"); owner.textContent = `${data.owner_email} · ${data.site.url} · révision ${data.site.revision}`;
     panel.append(title, owner);
+    const quality = document.createElement("section"); const qualityTitle = document.createElement("h3"); qualityTitle.textContent = "Qualité du site"; const qualityContent = document.createElement("div"); renderQuality(qualityContent, data.quality); quality.append(qualityTitle, qualityContent); panel.append(quality);
     if (data.site.status === "stopped") { const start = document.createElement("button"); start.type = "button"; start.textContent = "Démarrer le site"; start.onclick = async () => { try { await api(`/api/admin/sites/${id}/start`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(start); }
     else if (!["reserved", "provisioning", "stopping", "starting", "building", "updating", "reviewing"].includes(data.site.status)) { const stop = document.createElement("button"); stop.type = "button"; stop.textContent = "Arrêter le site"; stop.onclick = async () => { try { await api(`/api/admin/sites/${id}/stop`, { method: "POST" }); admin(); } catch (e) { error("adminError", e.message); } }; panel.append(stop); }
     const jobsTitle = document.createElement("h3"); jobsTitle.textContent = "Tâches"; panel.append(jobsTitle);

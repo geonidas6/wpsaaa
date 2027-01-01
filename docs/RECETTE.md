@@ -35,7 +35,11 @@ Pour chaque type de site représentatif, inspecter l'accueil, une page intérieu
 
 La revue examine aussi ce que le client n'a pas détaillé : pages et sections utiles au public, clarté des titres, cohérence du ton, absence de texte générique ou de faits inventés, finitions des pages intérieures et fonctionnement des liens. Vérifier que les animations donnent du relief sans gêner la lecture, restent fluides sur mobile et se réduisent avec `prefers-reduced-motion`. Pour une demande ciblée, vérifier la zone modifiée et ses composants partagés sans exiger une refonte involontaire du site. Le rapport `checks` doit nommer les pages, tailles, corrections et fonctions réellement contrôlées.
 
+Recettes automatiques disponibles : `python3 scripts/probe_fresh_site.py` crée et détruit un WordPress isolé, installe un thème enfant CSS/JS, importe un raster original et un média HTTPS de source inventoriée via le pont Codex, refuse un ID absent de l'inventaire, puis examine l'aperçu privé ; `python3 scripts/probe_source_coverage.py` valide la correspondance des pages et du logo de refonte ; `python3 scripts/probe_package_deploy.py` teste les protections du déploiement des thèmes/extensions ; `docker compose --env-file /etc/wpsass/platform.env -p wpsass exec -T web python - < scripts/probe_quality_access.py` vérifie les droits sur les rapports, la sauvegarde préalable et l'invalidation après restauration ; `python3 scripts/qa_quality_view.py` vérifie l'affichage client/admin à 390 et 320 px. Ces tests ne remplacent pas la création complète par Codex avec des briefs variés.
+
 Le contrôle de publication compare la révision attendue avec la page HTTPS et ses assets sans cache. Tester aussi la visite d'un navigateur qui a déjà reçu les anciens CSS/JS ; des URLs d'assets versionnées doivent porter les changements. L'agent ne déclare « terminé » que lorsque la version du site réellement servie correspond à celle vérifiée.
+
+Pour une retouche d'un site public, la sauvegarde `pre_ai` est actuellement créée avant l'écriture. La version publique stable pendant le travail et la promotion ciblée sans perte de commandes restent des critères non satisfaits : ne pas considérer la sauvegarde comme une zone de recette.
 
 ## Sécurité et limites
 
